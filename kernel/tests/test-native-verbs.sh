@@ -14,6 +14,7 @@ for test in wire order engine; do
     "$tmp/test-$test"
 done
 CC="$cc" sh "$here/test-native-objects.sh"
+CC="$cc" sh "$here/test-native-ring.sh"
 sh "$here/../verbs/generate-patch.sh" > "$tmp/native.patch"
 cmp "$tmp/native.patch" "$here/../verbs/0002-RDMA-add-opt-in-native-NHI-software-verbs.patch"
 printf 'ok - generated kernel patch exactly matches canonical sources\n'
