@@ -1,0 +1,25 @@
+gufo (neuhaus/gufo 3eb33a5): let an explicit --tp-gid-index name a GID that is
+not RoCE v2 on an Ethernet link layer. strix_nhi's native GID is IB-typed, and
+gufo otherwise refuses it even when the operator names it (docs/ZEROCOPY_VERBS.md,
+round twenty). Auto-selection is unchanged; RoCE v1 is still refused.
+
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/verbs.cpp b/src/models/qwen38_flash_next/kernels/rocm/verbs.cpp
+index 004be559..c6dea01a 100644
+--- a/src/models/qwen38_flash_next/kernels/rocm/verbs.cpp
++++ b/src/models/qwen38_flash_next/kernels/rocm/verbs.cpp
+@@ -939,11 +939,13 @@ private:
+       }
+       index = *chosen;
+     } else if (roce) {
++      // An explicit --tp-gid-index is the operator's choice: accept any GID
++      // but RoCE v1. strix_nhi's native GID is IB-typed on an Ethernet port.
+       distributed::RdmaGidEntry entry;
+       if (!GidEntry(index, &entry) ||
+-          entry.type != distributed::RdmaGidType::kRoceV2) {
++          entry.type == distributed::RdmaGidType::kRoceV1) {
+         SetError(error, "GID " + std::to_string(index) +
+-                            " is not a RoCE v2 GID of the RDMA port");
++                            " is missing or a RoCE v1 GID of the RDMA port");
+         return false;
+       }
+     }
