@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/scatterlist.h>
+#include <linux/vmalloc.h>
 #include "strix_nhi.h"
 
 struct sn_mr *sn_mr_get(struct sn_qp *q, u32 key, u64 address, u32 length, u32 access)
@@ -29,8 +30,11 @@ void sn_mr_put(struct sn_mr *m)
 }
 int sn_mr_copy(struct sn_mr *m, u64 address, void *buffer, u32 length, bool to_mr)
 {
-	size_t copied, skip;
+	size_t skip;
 
+	/* A receive posted with no scatter entry has no MR and takes no bytes. */
+	if (!m)
+		return length ? -EFAULT : 0;
 	lockdep_assert_held(&sn_dev(m->ib.device)->lock);
 	if (!m->users || !sn_range(m->base, m->size, address, length) ||
 	    (to_mr && !(m->access & IB_ACCESS_LOCAL_WRITE)))
@@ -48,16 +52,44 @@ int sn_mr_copy(struct sn_mr *m, u64 address, void *buffer, u32 length, bool to_m
 			iosys_map_memcpy_from(buffer, &m->vmap, off, length);
 		return 0;
 	}
+	/* CPU memory: through the kernel mapping of its pinned pages made at
+	 * registration. x86 caches are coherent with the user's own mapping and
+	 * with the NHI, so this alias needs no flushing. */
 	skip = address - m->base + ib_umem_offset(m->umem);
-	/* VIRT_DMA umem owns pinned CPU pages; only separate coherent staging
-	 * buffers are ever mapped into the NHI. sg_pcopy handles page boundaries. */
 	if (to_mr)
-		copied = sg_pcopy_from_buffer(m->umem->sgt_append.sgt.sgl,
-			m->umem->sgt_append.sgt.orig_nents, buffer, length, skip);
+		memcpy(m->vaddr + skip, buffer, length);
 	else
-		copied = sg_pcopy_to_buffer(m->umem->sgt_append.sgt.sgl,
-			m->umem->sgt_append.sgt.orig_nents, buffer, length, skip);
-	return copied == length ? 0 : -EFAULT;
+		memcpy(buffer, m->vaddr + skip, length);
+	return 0;
+}
+const void *sn_mr_cpu(struct sn_mr *m, u64 address)
+{
+	u64 off = address - m->base;
+
+	if (m->dmabuf)
+		return m->vmap.is_iomem ? NULL : m->vmap.vaddr + off;
+	return m->vaddr + off + ib_umem_offset(m->umem);
+}
+/* Map a CPU MR's pinned pages contiguously for the kernel (sn_mr.vaddr). */
+static void *sn_umem_vmap(struct ib_umem *umem)
+{
+	unsigned long n = ib_umem_num_pages(umem), i = 0;
+	struct sg_page_iter it;
+	struct page **pages;
+	void *vaddr = NULL;
+
+	pages = kvmalloc_array(n, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return NULL;
+	for_each_sgtable_page(&umem->sgt_append.sgt, &it, 0) {
+		if (i == n)
+			break;
+		pages[i++] = sg_page_iter_page(&it);
+	}
+	if (i == n)
+		vaddr = vmap(pages, n, VM_MAP, PAGE_KERNEL);
+	kvfree(pages);
+	return vaddr;
 }
 /* Lazily DMA-map the MR's pinned pages for the NHI device (first zero-copy
  * use); unmapped again at deregistration. The mapping device is the ring DMA
@@ -121,6 +153,10 @@ struct ib_mr *sn_reg_user_mr(struct ib_pd *pd, u64 start, u64 length,
 	int ret = 0;
 	u64 pinned = PAGE_ALIGN((start & ~PAGE_MASK) + length);
 
+	/* Optional access bits (relaxed ordering, ...) are hints a driver may
+	 * ignore, and none of them applies to this one. perftest's bandwidth
+	 * tests ask for relaxed ordering. */
+	access &= ~IB_ACCESS_OPTIONAL;
 	if (!udata || udata->inlen || udata->outlen || dmah || access & ~SN_ACCESS_FLAGS)
 		return ERR_PTR(-EOPNOTSUPP);
 	if (!length || length > SN_MR_BYTES || start > ULONG_MAX ||
@@ -141,6 +177,12 @@ struct ib_mr *sn_reg_user_mr(struct ib_pd *pd, u64 start, u64 length,
 	m->umem = ib_umem_get_va(&d->ib, start, length, access);
 	if (IS_ERR(m->umem)) {
 		ret = PTR_ERR(m->umem);
+		goto fail;
+	}
+	m->vaddr = sn_umem_vmap(m->umem);
+	if (!m->vaddr) {
+		ib_umem_release(m->umem);
+		ret = -ENOMEM;
 		goto fail;
 	}
 	m->ib.device = &d->ib;
@@ -177,6 +219,7 @@ struct ib_mr *sn_reg_user_mr_dmabuf(struct ib_pd *pd, u64 offset, u64 length,
 	u64 pinned = PAGE_ALIGN(length);
 	int ret = 0;
 
+	access &= ~IB_ACCESS_OPTIONAL;	/* hints; see sn_reg_user_mr() */
 	if (dmah || access & ~SN_ACCESS_FLAGS)
 		return ERR_PTR(-EOPNOTSUPP);
 	/* Page-aligned offset and iova keep a frame-aligned iova frame-aligned in
@@ -254,6 +297,8 @@ static void sn_mr_release(struct sn_mr *m)
 	else if (m->map_nents)
 		dma_unmap_sg(m->map_dev, m->umem->sgt_append.sgt.sgl,
 			m->umem->sgt_append.sgt.orig_nents, DMA_BIDIRECTIONAL);
+	if (m->vaddr)
+		vunmap(m->vaddr);
 	ib_umem_release(m->umem);
 }
 int sn_dereg_mr(struct ib_mr *ib, struct ib_udata *udata)

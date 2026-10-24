@@ -41,6 +41,8 @@ extern bool sn_zc_read;
 extern unsigned int sn_zc_read_fault;
 extern unsigned int sn_zc_send_fault;
 extern unsigned int sn_ack_drop;
+extern unsigned int sn_zc_threshold;
+extern unsigned int sn_stripe_percent, sn_stripe_inflight;
 #define SN_SERVICE "strixv1"
 #define SN_CONTROL_BYTES 112
 /* Handshake retransmission intervals; loss is expected, peers retransmit. */
@@ -77,6 +79,11 @@ struct sn_mr {
 	 * ordinary CPU-page MR. See docs/GPU_DIRECT_VERBS.md. */
 	struct ib_umem_dmabuf *dmabuf;
 	struct iosys_map vmap;
+	/* CPU MR: its pinned pages mapped contiguously for the kernel at
+	 * registration, so a staged copy is one memcpy at any offset. Walking
+	 * the scatterlist instead (sg_pcopy_*) skips page by page: ~1.1 us per
+	 * MiB of offset, ~100 us at the far end of a 144 MiB MR (round twenty). */
+	void *vaddr;
 };
 struct sn_cq {
 	struct ib_cq ib;
@@ -89,9 +96,13 @@ struct sn_cq {
 	bool failed;
 };
 struct sn_wqe {
-	struct sn_mr *mr;
+	struct sn_mr *mr;	/* NULL for a receive posted with no scatter entry */
 	u64 id, address, remote_address;
 	u32 length, rkey, opcode, flags;
+	/* SN_WRITE_IMM's immediate, network order as verbs carries it. A receive
+	 * WQE that a WRITE with immediate consumed takes opcode SN_WRITE_IMM and
+	 * the immediate it delivered. */
+	u32 imm;
 };
 struct sn_qp {
 	struct ib_qp ib;
@@ -144,6 +155,19 @@ struct sn_qp {
 	bool zc_read_reply_ready;
 	/* This SEND was refused for zero-copy (SN_STAGED) and is resent staged. */
 	bool send_staged;
+	/* The active SQ operation takes the zero-copy path: sn_zc_eligible() as
+	 * it stood when the operation started, so a zc_threshold change cannot
+	 * move an operation between paths half way through. */
+	bool zc_op;
+	/* Striping (stripe_percent), sender: the split point of the active SQ
+	 * operation (0 when not striped) and the next framed byte to send. */
+	u32 stripe_point, stripe_offset;
+	/* Receiver: the inbound operation's split point, the framed bytes placed
+	 * so far, where they go, and whether the burst part has already landed. */
+	u32 rx_stripe_point, rx_stripe_received;
+	struct sn_mr *rx_stripe_mr;
+	u64 rx_stripe_address;
+	bool rx_zc_landed;
 	/* zc_send_fault selection for this SEND/WRITE (SN_FAULT_*), and a ZC_READY
 	 * held back to be applied right after the descriptor retransmit. */
 	u8 zc_send_fault;
@@ -154,7 +178,19 @@ struct sn_qp {
 	 * inbound burst at a time is the invariant this preserves. */
 	bool zc_held;
 	struct sn_header zc_held_header;
+	/* Burst-stall detection (SN_BURST_STALL_NS): when this side's outbound
+	 * burst last queued a frame and its inbound burst last landed one, and
+	 * whether the current stall was already recorded. */
+	u64 zc_tx_moved_ns, zc_rx_moved_ns;
+	bool zc_tx_stall_noted, zc_rx_stall_noted;
 };
+/* sn_stall_snapshot() statuses besides QP errors (positive) and 0 (drain). */
+#define SN_SNAP_TIMEOUT	(-1)	/* a zero-copy ACK/retransmit timeout */
+#define SN_SNAP_BURST	(-2)	/* a zero-copy burst made no progress for SN_BURST_STALL_NS */
+/* No timer runs while a burst is still queueing or landing, so a burst the
+ * NHI stops moving is noticed only by this: no frame queued (sender, TX ring
+ * full) or landed (receiver) for 10 ms. Diagnostic only; nothing is retried. */
+#define SN_BURST_STALL_NS 10000000ULL
 /* Ring and QP state frozen where a zero-copy stall is detected, before the QP
  * error flushes it: the responder's latest wait for its data TX ring to drain
  * under a READ fallback, and the latest QP error other than a flush on either
@@ -274,7 +310,11 @@ struct sn_device {
 	/* Frames from a peer that speaks another wire version, and READ probes this
 	 * host sent to recover a lost READ_ACK. */
 	u64 version_mismatch, zc_read_probe;
-	struct sn_stall_snap snap_drain, snap_err, snap_tmo;
+	/* Zero-copy bursts that stalled for SN_BURST_STALL_NS, either side. */
+	u64 zc_burst_stalls;
+	/* Striped operations sent, and framed bytes sent and placed. */
+	u64 stripe_ops, stripe_tx_bytes, stripe_rx_bytes;
+	struct sn_stall_snap snap_drain, snap_err, snap_tmo, snap_burst;
 	/* Poller timing for stall diagnosis: when a data frame was last harvested,
 	 * when the last pass started and whether it left work outstanding, and the
 	 * worst gap between passes that started with work outstanding. */
@@ -329,6 +369,11 @@ struct ib_mr *sn_reg_user_mr_dmabuf(struct ib_pd *pd, u64 offset, u64 length,
 				   struct ib_dmah *dmah,
 				   struct uverbs_attr_bundle *attrs);
 int sn_ring_send(struct sn_device *d, struct sn_header *h, const void *payload, bool control);
+/* Frames queued on the control TX ring and not yet sent (ring.c). */
+unsigned int sn_ring_tx_queued(struct sn_device *d);
+/* A CPU pointer to the MR's bytes at address, or NULL when the MR has no
+ * kernel mapping that can be read directly (mr.c). */
+const void *sn_mr_cpu(struct sn_mr *m, u64 address);
 int sn_rings_start(struct sn_device *d);
 int sn_rings_stop(struct sn_device *d);
 /* The peer sent a frame for another wire version (d->version_mismatch already

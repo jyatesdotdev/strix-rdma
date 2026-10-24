@@ -41,12 +41,12 @@ and [provider interface/build](../providers/strix_nhi/README.md).
 | Platform | NHI PCI1022:158d/158e only, pinned software-CM path; all other controllers rejected |
 | Port | one; ACTIVE only with same-XDomain thunderbolt-net carrier and reciprocal native readiness; Ethernet metadata, zero protocol capability bits, unknown speed/width |
 | Addressing | native nonzero GID0, cached type IB by core classification, **not RoCEv2/IB packet interoperability**; port1/PKey0 |
-| Objects | one context/PD/RC QP, SQ4/RQ4, exactly one SGE per WR; two CQs up to64 each |
-| Memory | four MRs, each <=8MiB, page-rounded aggregate32MiB plus normal memlock; fresh nonreused keys; CPU pages (`ibv_reg_mr`) or GPU memory as a pinned DMA-BUF (`ibv_reg_dmabuf_mr`, page-aligned offset and iova) |
-| Operations | SEND/RECV, bounded software WRITE/READ <=2MiB; one real requester/responder READ resource; signaled/unsignaled and serialized FENCE |
-| Wire | version 2, exact match required; another version is refused at the first frame and reported as a version mismatch |
-| Setup | MTU4096 only, 24-bit PSNs, global exact peer GID, SGID0/hop64; timeout14, min_rnr_timer12, retry/rnr_retry0..6, read depths0..1 |
-| Unsupported | ODP, revocable DMA-BUF, relaxed ordering, inline/solicited send, IMM/invalidation, atomics, SRQ/MW, other QP types, CM/MAD, alternate routes, infinite retries, other MTUs/timer policies |
+| Objects | one context/PD/RC QP, SQ16/RQ16, one SGE per send WR and zero or one per receive; two CQs up to64 each |
+| Memory | four MRs, each <=256MiB, page-rounded aggregate 512MiB plus normal memlock; fresh nonreused keys; CPU pages (`ibv_reg_mr`, mapped into the kernel at registration so a staged copy costs the same at any offset) or GPU memory as a pinned DMA-BUF (`ibv_reg_dmabuf_mr`, page-aligned offset and iova) |
+| Operations | SEND/RECV, WRITE, WRITE with immediate (consumes one receive, completes it as `RECV_RDMA_WITH_IMM`), READ. Staged up to 2MiB; SEND/WRITE up to 64MiB on the zero-copy path only (frame-aligned buffers, checked at post); READ <=2MiB. Zero-copy SEND/WRITE above 1MiB is striped across both NHI ring pairs (`stripe_percent`). One real requester/responder READ resource; signaled/unsignaled and serialized FENCE |
+| Wire | version 3, exact match required; another version is refused at the first frame and reported as a version mismatch |
+| Setup | MTU4096 only, 24-bit PSNs (0 included), global exact peer GID, SGID0, any hop limit; timeout14, min_rnr_timer12, retry_cnt0..7, rnr_retry0..7 (7 = unlimited, still bounded by the 30 s progress watchdog), read depths0..1 |
+| Unsupported | ODP, revocable DMA-BUF, relaxed ordering (an optional hint, ignored), inline/solicited send, SEND with immediate, invalidation, atomics, SRQ/MW, other QP types, CM/MAD, alternate routes, other MTUs/timer policies |
 
 Unsupported operations are rejected; they are not reported as successes. Local
 NHI TX completion returns only staging ownership. Successful verbs SEND/WRITE

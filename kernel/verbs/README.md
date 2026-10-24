@@ -161,11 +161,17 @@ out-of-tree reproduction; the executed build used an owned in-container tree.
   Provider command structures must not append private input/output bytes.
 - One context, one PD, one RC QP, up to two CQs of 1..64 entries (the reference
   workload uses a shared
-  CQ8). QP SQ/RQ depths 1..4, **exactly one SGE** per WR, including zero-length
-  transfers. CQ overflow emits CQ_ERR, fails the QP and never overwrites unread
+  CQ8). QP SQ/RQ depths 1..16, **exactly one SGE** per send WR, including
+  zero-length transfers, and zero or one per receive (a receive with none is
+  what an RDMA WRITE with immediate consumes). CQ overflow emits CQ_ERR, fails the QP and never overwrites unread
   CQEs. Unsignaled successful SQ work has no CQE; errors/flushes do.
-- Up to four CPU MRs, each 1..8 MiB; aggregate **page-rounded** pins <=32 MiB,
-  additionally subject to normal memlock accounting. Local/rkey is a monotonic
+- Optional MR access bits (`IB_ACCESS_OPTIONAL`, such as relaxed ordering) are
+  hints and ignored; any other unknown bit is refused.
+- Up to four MRs, each 1..256 MiB; aggregate **page-rounded** pins <=512 MiB,
+  additionally subject to normal memlock accounting. A CPU MR's pinned pages
+  are mapped into the kernel at registration (`vmap`), so the staged path copies
+  with one `memcpy` at any offset: through the scatterlist it cost ~1.1 us per
+  MiB of offset. Local/rkey is a monotonic
   nonreused device-lifetime key; exhaustion fails instead of wrapping. Keys are
   checked with PD, range and access; deregistration returns EBUSY while a WQE or
   incomplete WRITE retains the MR. QP destruction joins copying under the device
@@ -175,17 +181,30 @@ out-of-tree reproduction; the executed build used an owned in-container tree.
   device-owned identities holding only `qp_num` (freed after uverbs drains).
   Only a poll stalled across two destroy/create cycles could report a newer
   QPN; that is cosmetic, not a use-after-free.
-- SEND, RECV, WRITE, READ <=2 MiB. One serialized active SQ op, one actual READ
+- SEND, RECV, WRITE, RDMA WRITE with immediate and READ. Up to 2 MiB on the
+  staged path; SEND and WRITE up to 64 MiB on the zero-copy path only, so
+  above 2 MiB their buffers must be frame aligned (rejected at post otherwise,
+  and a receive above 2 MiB must be aligned too); READ <=2 MiB because its
+  zero-copy form falls back to staged. A WRITE with immediate places like a
+  WRITE and consumes the responder's next receive, completing it as
+  `RECV_RDMA_WITH_IMM` with the immediate and the written length; with none
+  posted it is RNR, like a SEND. One serialized active SQ op, one actual READ
   requester and one responder snapshot. SEND_SIGNALED and FENCE supported;
-  FENCE follows naturally from serialization. Inline, solicited, IMM,
-  invalidate, atomics, SRQ, MW, ODP, relaxed ordering and all other ops fail.
+  FENCE follows naturally from serialization. Inline, solicited, SEND with
+  immediate, invalidate, atomics, SRQ, MW, ODP, relaxed ordering and all other
+  ops fail.
 - RESET->INIT->RTR->RTS; ERR and RESET teardown supported. Other transitions
-  fail. INIT: port1, PKey0, access subset LOCAL_WRITE/REMOTE_READ/REMOTE_WRITE.
+  fail. A QP pairs with its peer from RTR, as a responder: it places WRITEs
+  and SENDs, serves READs and ACKs, and only starting its own SQ work needs
+  RTS. Pairing checks the PSNs that are known, so a responder's SQ PSN is
+  first checked by its peer when it sends. Until RTS sets them, a responder
+  times its own recovery with timeout 14 and 7 retries. INIT: port1, PKey0, access subset LOCAL_WRITE/REMOTE_READ/REMOTE_WRITE.
   RTR: MTU4096 **only**, 24-bit QPN/PSN, global AH with peer GID, port1, SGID0,
-  hop_limit64, flow_label/traffic_class/SL/static_rate0, read depth0..1,
-  min_rnr_timer12 **only**. RTS: PSN24, timeout14 **only**, retry/rnr_retry0..6,
-  max_rd_atomic0..1. Infinite retries and other timer/MTU policies are rejected,
-  not silently reinterpreted. Query QP preserves accepted setup attributes.
+  any hop_limit (one point-to-point hop), flow_label/traffic_class/SL/static_rate0, read depth0..1,
+  min_rnr_timer12 **only**. RTS: PSN24 (0 included), timeout14 **only**,
+  retry_cnt0..7, rnr_retry0..7 where 7 is the IB spec's unlimited RNR retry
+  (the 30-second progress watchdog still bounds it), max_rd_atomic0..1. Other
+  timer/MTU policies are rejected, not silently reinterpreted. Query QP preserves accepted setup attributes.
 - Timeout14 = 67,108,864 ns; timer12 = 640,000 ns. Polling rounds delays upward.
   An independent 30-second staging/binding/assembly watchdog bounds local
   stalls. Standard posted but unmatched receives can remain pending until
@@ -194,7 +213,22 @@ out-of-tree reproduction; the executed build used an owned in-container tree.
   includes QP generations so the visible 24-bit PSN is not the replay key.
 - `native_stats` under the RDMA device reports native TX/RX frames, rejected
   decoded frames and SEND/WRITE/READ placement byte counts. These are kernel
-  counters, not evidence of measured hardware throughput.
+  counters, not evidence of measured hardware throughput. `zc_burst_stalls`
+  counts zero-copy bursts that made no progress for 10 ms, and `stall_snap`'s
+  `burst` entry freezes both data rings' state at the latest one.
+- `zc_threshold` (0644, default 1048576): SENDs and WRITEs larger than this go
+  zero-copy when eligible, smaller ones staged; READs keep 64 KiB. Each
+  operation latches its path when it starts. Exchanging both ways at once, as
+  tensor parallelism does, staged was faster at every size up to 1 MiB and
+  never stalled (`docs/ZEROCOPY_VERBS.md`, round twenty).
+- `stripe_percent` (0644, default 50) and `stripe_inflight` (0644, default 16):
+  a zero-copy SEND/WRITE sends that share of its bytes, from a frame-aligned
+  split point to the end, as `SN_STRIPE` frames on the control ring while the
+  rest bursts on the data ring. Both ring pairs then carry bulk data: ~1.9 GB/s
+  one way and ~2.4 GB/s each way exchanging, against ~1.1 and ~1.3.
+  `stripe_inflight` bounds the stripe frames queued on the control TX ring.
+  `stripe_ops`, `stripe_tx_bytes` and `stripe_rx_bytes` count them. Round
+  twenty-one.
 
 The reference consumer is a Linux ROCm tensor-parallel RoCE transport header:
 two 8 MiB LOCAL_WRITE-only MRs, window4/2 MiB, shared CQ8, access_flags0 and read
@@ -633,10 +667,13 @@ inference re-run over the zero-copy data plane (the earlier proven run predates
 it). Do not describe this bounded experimental implementation as
 complete RC or production-ready.
 
-**Mixed-version pairs are refused at the first frame (wire version 2).** The
-wire version is checked in every frame header. Since 2026-10-12 `SN_VERSION` is
-2: version 1 was SEND/WRITE/READ and their zero-copy forms, and 2 adds the
-`SN_STAGED` refusal status and the `SN_READ_PROBE` recovery frame. Two builds
+**Mixed-version pairs are refused at the first frame (wire version 3).** The
+wire version is checked in every frame header. Version 1 was SEND/WRITE/READ
+and their zero-copy forms; 2 (2026-10-12) adds the `SN_STAGED` refusal status
+and the `SN_READ_PROBE` recovery frame; 3 (2026-10-19) adds RDMA WRITE with
+immediate (`SN_WRITE_IMM`, `SN_ZC_WRITE_IMM`, and the immediate at header bytes
+100..103), queues of 16, zero-copy messages up to 64 MiB with staged frames
+held to 2 MiB, and sequence 0 on zero-copy descriptors (an SQ PSN of 0). Two builds
 that disagree about what those values mean cannot talk, so a frame from another
 version does not decode. That is deliberate: it is refused at the first frame
 rather than forming a session that fails in the middle of an operation.
@@ -646,7 +683,7 @@ mismatch apart from corruption: `version_mismatch` counts it (corruption still
 counts `bad_frames`), and the first mismatched frame logs
 
 ```text
-strix_nhi: peer speaks wire version N, this build speaks 2; refusing the session
+strix_nhi: peer speaks wire version N, this build speaks 3; refusing the session
 ```
 
 The port stays down. Before the bump, a mixed pair formed a session and then

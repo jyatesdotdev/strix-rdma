@@ -122,12 +122,19 @@ static void test_opcodes(void)
 	}
 	h = header(); h.opcode = SN_READ; h.rkey = 1;
 	h.address = ~(sn_u64)0; h.total = 1; assert(!sn_header_valid(&h));
-	h = header(); h.opcode = SN_CREDIT; h.total = 5; assert(!sn_header_valid(&h));
+	h = header(); h.opcode = SN_CREDIT; h.total = SN_QUEUE_DEPTH; assert(sn_header_valid(&h));
+	h.total = SN_QUEUE_DEPTH + 1; assert(!sn_header_valid(&h));
 	h = header(); h.opcode = SN_ACK; h.sequence = 0;
 	h.status = SN_STAGED; assert(sn_header_valid(&h));
 	h.status = SN_STAGED + 1; assert(!sn_header_valid(&h));
 	h = header(); h.rkey = 1; assert(!sn_header_valid(&h));
 	h = header(); h.total = 1; assert(!sn_header_valid(&h));
+	/* v3: BIND/BIND_ACK may say the sender is a responder still in RTR. */
+	h = header(); h.opcode = SN_BIND; h.dst_generation = 0;
+	assert(sn_header_valid(&h));
+	h.total = SN_BIND_RTR; assert(sn_header_valid(&h));
+	h.total = SN_BIND_RTR << 1; assert(!sn_header_valid(&h));
+	h.opcode = SN_BIND_ACK; h.dst_generation = 6; h.total = SN_BIND_RTR; assert(sn_header_valid(&h));
 	puts("ok 6 - all opcodes roundtrip with canonical operation-specific fields");
 }
 /* The two zero-copy burst descriptors differ only in whether they name a remote
@@ -149,8 +156,10 @@ static void test_zc_descriptors(void)
 	h.offset = 1; assert(!sn_header_valid(&h)); h.offset = 0;
 	h.status = SN_ACCESS; assert(!sn_header_valid(&h)); h.status = SN_OK;
 	h.ack_sequence = 1; assert(!sn_header_valid(&h)); h.ack_sequence = 0;
-	h.sequence = 0; assert(!sn_header_valid(&h)); h.sequence = 0xffffff;
-	h.total = 0; assert(!sn_header_valid(&h)); h.total = SN_MESSAGE;
+	h.sequence = 0; assert(sn_header_valid(&h)); h.sequence = 0xffffff;	/* v3: PSN 0 */
+	h.total = 0; assert(!sn_header_valid(&h));
+	h.total = SN_MAX_MESSAGE; assert(sn_header_valid(&h));
+	h.total = SN_MAX_MESSAGE + 1; assert(!sn_header_valid(&h)); h.total = SN_MESSAGE;
 
 	h.opcode = SN_ZC_WRITE;
 	assert(!sn_header_valid(&h));
@@ -167,10 +176,11 @@ static void test_zc_descriptors(void)
 	h.offset = 1; assert(!sn_header_valid(&h)); h.offset = 0;
 	h.status = SN_ACCESS; assert(!sn_header_valid(&h)); h.status = SN_OK;
 	h.ack_sequence = 1; assert(!sn_header_valid(&h)); h.ack_sequence = 0;
-	h.sequence = 0; assert(!sn_header_valid(&h)); h.sequence = 0xffffff;
+	h.sequence = 0; assert(sn_header_valid(&h)); h.sequence = 0xffffff;
 	h.rkey = 0; assert(!sn_header_valid(&h)); h.rkey = 7;
 	h.total = 0; assert(!sn_header_valid(&h));
-	h.total = SN_MESSAGE + 1; assert(!sn_header_valid(&h)); h.total = SN_MESSAGE;
+	h.total = SN_MAX_MESSAGE; assert(sn_header_valid(&h));
+	h.total = SN_MAX_MESSAGE + 1; assert(!sn_header_valid(&h)); h.total = SN_MESSAGE;
 
 	h = header(); h.opcode = SN_ZC_READY; h.sequence = 0; h.ack_sequence = 0xffffff;
 	assert(sn_header_valid(&h));
@@ -207,9 +217,10 @@ static void test_zc_read_descriptor(void)
 	h.offset = 1; assert(!sn_header_valid(&h)); h.offset = 0;
 	h.status = SN_ACCESS; assert(!sn_header_valid(&h)); h.status = SN_OK;
 	h.ack_sequence = 1; assert(!sn_header_valid(&h)); h.ack_sequence = 0;
-	h.sequence = 0; assert(!sn_header_valid(&h)); h.sequence = 0xffffff;
+	h.sequence = 0; assert(sn_header_valid(&h)); h.sequence = 0xffffff;
 	h.rkey = 0; assert(!sn_header_valid(&h)); h.rkey = 7;
 	h.total = 0; assert(!sn_header_valid(&h));
+	/* Its staged fallback bounds it, unlike a zero-copy SEND or WRITE. */
 	h.total = SN_MESSAGE + 1; assert(!sn_header_valid(&h)); h.total = SN_MESSAGE;
 	h.src_qpn = 0; assert(!sn_header_valid(&h));
 	puts("ok 9 - zero-copy READ request: source rkey/address required, reply stays header-less");
@@ -233,7 +244,8 @@ static void test_wire_version(void)
 	assert(!sn_decode(&got, p, SN_HEADER) && got.opcode == SN_READ_ACK);
 	p[5] = 1; assert(sn_decode(&got, p, SN_HEADER));
 	repair_crc(p, SN_HEADER);
-	puts("ok 10 - the wire version is checked in every frame, and SN_VERSION is 2");
+	assert(SN_VERSION == 3);
+	puts("ok 10 - the wire version is checked in every frame, and SN_VERSION is 3");
 }
 /* The probe that recovers a lost READ_ACK while the connection is idle. */
 static void test_read_probe(void)
@@ -242,7 +254,7 @@ static void test_read_probe(void)
 	sn_u8 p[SN_FRAME];
 
 	h.opcode = SN_READ_PROBE; h.total = SN_MESSAGE; h.sequence = 0;
-	assert(!sn_header_valid(&h));			/* serial required */
+	assert(sn_header_valid(&h));			/* v3: serial 0 is PSN 0 */
 	h.sequence = 7; assert(sn_header_valid(&h));
 	assert(!sn_encode(p, sizeof(p), &h) && !sn_decode(&got, p, SN_HEADER));
 	assert(!memcmp(&got, &h, sizeof(h)));
@@ -257,11 +269,88 @@ static void test_read_probe(void)
 	h.total = SN_MESSAGE + 1; assert(!sn_header_valid(&h));
 	puts("ok 11 - READ probe: serial and length only, no payload and no remote key");
 }
+/* v3: RDMA WRITE with immediate. The immediate travels at bytes 100..103 and
+ * only the two WITH_IMM opcodes may carry one; otherwise a staged WRITE_IMM is
+ * a staged WRITE and a zero-copy one a zero-copy WRITE. */
+static void test_write_imm(void)
+{
+	struct sn_header h = header(), got;
+	sn_u8 p[SN_FRAME];
+	unsigned int i;
+
+	h.opcode = SN_WRITE_IMM; h.total = h.length = 100; h.rkey = 9;
+	h.address = 0x700000000000ULL; h.imm = 0x01020304;
+	memset(p + SN_HEADER, 0x5c, h.length);
+	assert(!sn_encode(p, sizeof(p), &h) && !sn_decode(&got, p, SN_HEADER + h.length));
+	assert(!memcmp(&got, &h, sizeof(h)) && got.imm == 0x01020304);
+	assert(p[100] == 1 && p[101] == 2 && p[102] == 3 && p[103] == 4);
+	for (i = 104; i < SN_HEADER; i++) {			/* still reserved */
+		p[i] = 1; repair_crc(p, SN_HEADER + h.length);
+		assert(sn_decode(&got, p, SN_HEADER + h.length));
+		p[i] = 0; repair_crc(p, SN_HEADER + h.length);
+	}
+	h.imm = 0; assert(sn_header_valid(&h)); h.imm = 7;	/* 0 is a valid immediate */
+	h.rkey = 0; assert(!sn_header_valid(&h)); h.rkey = 9;
+	h.total = h.length = 0; assert(sn_header_valid(&h));	/* zero-length notify */
+	h.total = SN_MESSAGE + 1; h.length = SN_PAYLOAD; assert(!sn_header_valid(&h));
+	h = header(); h.opcode = SN_ZC_WRITE_IMM; h.total = SN_MAX_MESSAGE; h.rkey = 9;
+	h.address = 0x700000000000ULL; h.imm = 0xffffffffU; h.sequence = 0;
+	assert(!sn_encode(p, sizeof(p), &h) && !sn_decode(&got, p, SN_HEADER));
+	assert(!memcmp(&got, &h, sizeof(h)));
+	h.length = 1; assert(!sn_header_valid(&h)); h.length = 0;
+	h.total = SN_MAX_MESSAGE + 1; assert(!sn_header_valid(&h)); h.total = SN_FRAME;
+	h.rkey = 0; assert(!sn_header_valid(&h)); h.rkey = 9;
+	/* Every other opcode must leave the immediate zero. */
+	h = header(); h.imm = 1; h.total = h.length = 1; assert(!sn_header_valid(&h));
+	h = header(); h.opcode = SN_WRITE; h.rkey = 9; h.imm = 1; assert(!sn_header_valid(&h));
+	h = header(); h.opcode = SN_ZC_WRITE; h.rkey = 9; h.total = SN_FRAME; h.imm = 1;
+	assert(!sn_header_valid(&h));
+	h = header(); h.opcode = SN_ACK; h.sequence = 0; h.imm = 1; assert(!sn_header_valid(&h));
+	/* A staged frame may not describe more than the staging buffers hold. */
+	h = header(); h.total = SN_MESSAGE + 1; h.length = SN_PAYLOAD; assert(!sn_header_valid(&h));
+	puts("ok 12 - WRITE with immediate: imm at 100..103 only on WITH_IMM opcodes; staged frames stop at SN_MESSAGE");
+}
+/* v3 striping: a zero-copy SEND/WRITE descriptor may carry a frame-aligned
+ * split point in offset, and SN_STRIPE carries the framed part from there. */
+static void test_striping(void)
+{
+	struct sn_header h = header(), got;
+	sn_u8 p[SN_FRAME];
+	unsigned int opcode;
+
+	for (opcode = SN_ZC_SEND; opcode <= SN_ZC_WRITE_IMM; opcode++) {
+		if (opcode != SN_ZC_SEND && opcode != SN_ZC_WRITE && opcode != SN_ZC_WRITE_IMM)
+			continue;
+		h = header(); h.opcode = opcode; h.total = 8 * SN_FRAME;
+		if (opcode != SN_ZC_SEND) h.rkey = 7;
+		h.offset = 4 * SN_FRAME; assert(sn_header_valid(&h));
+		assert(!sn_encode(p, sizeof(p), &h) && !sn_decode(&got, p, SN_HEADER));
+		assert(got.offset == 4 * SN_FRAME);
+		h.offset = 4 * SN_FRAME + 1; assert(!sn_header_valid(&h));	/* not a frame boundary */
+		h.offset = 8 * SN_FRAME; assert(!sn_header_valid(&h));	/* leaves no framed part */
+		h.offset = 0; assert(sn_header_valid(&h));			/* not striped */
+	}
+	h = header(); h.opcode = SN_ZC_READ; h.total = 8 * SN_FRAME; h.rkey = 7;
+	h.offset = 4 * SN_FRAME; assert(!sn_header_valid(&h));		/* READs never stripe */
+	h = header(); h.opcode = SN_STRIPE; h.total = SN_MAX_MESSAGE;
+	h.offset = SN_MAX_MESSAGE - 100; h.length = 100;
+	memset(p + SN_HEADER, 0x3c, h.length);
+	assert(!sn_encode(p, sizeof(p), &h) && !sn_decode(&got, p, SN_HEADER + h.length));
+	assert(!memcmp(&got, &h, sizeof(h)));
+	h.length = 0; assert(!sn_header_valid(&h)); h.length = 100;
+	h.offset = 0; assert(!sn_header_valid(&h));			/* never at 0 */
+	h.offset = SN_MAX_MESSAGE - 99; assert(!sn_header_valid(&h));	/* past total */
+	h.offset = SN_FRAME; h.rkey = 1; assert(!sn_header_valid(&h)); h.rkey = 0;
+	h.address = 1; assert(!sn_header_valid(&h)); h.address = 0;
+	h.imm = 1; assert(!sn_header_valid(&h)); h.imm = 0;
+	h.total = SN_MAX_MESSAGE + 1; assert(!sn_header_valid(&h));
+	puts("ok 13 - striping: a frame-aligned split point on zero-copy SEND/WRITE descriptors only; SN_STRIPE from it on");
+}
 int main(void)
 {
 	unsigned int id;
 
-	puts("1..11");
+	puts("1..13");
 	test_codec(); test_admission(); test_opcodes(); test_zc_descriptors();
 	assert(sn_crc((const sn_u8 *)"123456789", 9) == 0xe3069283U);
 	for (id = 0; id <= 0xffff; id++) {
@@ -270,5 +359,6 @@ int main(void)
 	}
 	puts("ok 8 - CRC32C reference vector and exhaustive admitted PCI identity predicate");
 	test_zc_read_descriptor(); test_wire_version(); test_read_probe();
+	test_write_imm(); test_striping();
 	return 0;
 }

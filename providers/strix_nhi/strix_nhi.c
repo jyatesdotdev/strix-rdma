@@ -189,7 +189,11 @@ static int strix_post_recv(struct ibv_qp *ibv, struct ibv_recv_wr *wr,
 	pthread_mutex_lock(&qp->recv_lock);
 	for (; wr; wr = wr->next) {
 		struct ibv_recv_wr one = *wr, *cmd_bad = NULL;
-		if (wr->num_sge != 1 || !wr->sg_list) { ret = EINVAL; break; }
+		/* No scatter entry is a zero-length receive, which an RDMA WRITE
+		 * with immediate consumes; marshalling then reads no SGE. */
+		if (wr->num_sge < 0 || wr->num_sge > 1 || (wr->num_sge && !wr->sg_list)) {
+			ret = EINVAL; break;
+		}
 		one.next = NULL;
 		ret = ibv_cmd_post_recv(ibv, &one, &cmd_bad);
 		if (ret) break;

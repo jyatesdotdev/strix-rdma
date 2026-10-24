@@ -21,7 +21,7 @@ int __wrap_ibv_cmd_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr,
                             struct ibv_recv_wr **bad)
 {
 	(void)qp;
-	assert(!wr->next && wr->num_sge == 1);
+	assert(!wr->next && (wr->num_sge == 1 || (!wr->num_sge && !wr->sg_list)));
 	ids[calls++] = wr->wr_id;
 	if (calls == fail_at) { *bad = wr; return failure; }
 	return 0;
@@ -110,9 +110,18 @@ static void post_test(void)
 	assert(ids[0] == 40 && ids[1] == 41 && ids[2] == 42);
 	calls = 0;
 	assert(!strix_post_recv(&qp.ibv, recv, &rbad) && !rbad && calls == 3);
+	/* A receive with no scatter entry (what an RDMA WRITE with immediate
+	 * consumes) is forwarded; a missing SGE array or a negative count is not. */
+	recv[1].num_sge = 0; recv[1].sg_list = NULL; calls = 0;
+	assert(!strix_post_recv(&qp.ibv, recv, &rbad) && !rbad && calls == 3 && ids[1] == 41);
+	recv[1].num_sge = 1; calls = 0;
+	assert(strix_post_recv(&qp.ibv, recv, &rbad) == EINVAL && rbad == &recv[1] && calls == 1);
+	recv[1].num_sge = -1; recv[1].sg_list = &sge; calls = 0;
+	assert(strix_post_recv(&qp.ibv, recv, &rbad) == EINVAL && rbad == &recv[1] && calls == 1);
+	recv[1].num_sge = 1;
 	assert(!strix_post_send(&qp.ibv, NULL, &bad) && !bad);
 	pthread_mutex_destroy(&qp.send_lock); pthread_mutex_destroy(&qp.recv_lock);
-	puts("ok 2 - bounded commands, partial prefixes, first bad WR, SGE validation and order");
+	puts("ok 2 - bounded commands, partial prefixes, first bad WR, SGE validation (scatter-less receives allowed) and order");
 }
 static void lifetime_test(void)
 {

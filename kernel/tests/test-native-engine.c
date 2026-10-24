@@ -16,12 +16,16 @@
 #define SN_CONTROL_BYTES 112
 #define SN_HELLO_INTERVAL_NS 100000000ULL
 #define SN_BIND_INTERVAL_NS 100000000ULL
+#define SN_SNAP_TIMEOUT (-1)
+#define SN_SNAP_BURST (-2)
+#define SN_BURST_STALL_NS 10000000ULL
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define U64_MAX UINT64_MAX
 #define IB_ACCESS_LOCAL_WRITE 1
 #define IB_ACCESS_REMOTE_WRITE 2
 #define IB_ACCESS_REMOTE_READ 4
+#define IB_QPS_RTR 2
 #define IB_QPS_RTS 3
 #define IB_QPS_ERR 6
 #define IB_SEND_SIGNALED 2
@@ -36,7 +40,9 @@ enum ib_wc_status { IB_WC_SUCCESS, IB_WC_GENERAL_ERR, IB_WC_RNR_RETRY_EXC_ERR,
 	IB_WC_LOC_LEN_ERR, IB_WC_RETRY_EXC_ERR };
 struct sn_device;
 struct sn_mr { u8 *data; u64 base; u32 size, key, access, users; };
-struct sn_wqe { struct sn_mr *mr; u64 id, address, remote_address; u32 length, rkey, opcode, flags; };
+struct sn_wqe { struct sn_mr *mr; u64 id, address, remote_address; u32 length, rkey, opcode, flags, imm; };
+/* Room for the largest zero-copy message; calloc keeps untouched pages free. */
+#define TEST_MR_BYTES SN_MAX_MESSAGE
 struct sn_qp {
 	struct { struct sn_device *device; u32 qp_num; } ib;
 	struct { u32 qp_state, qp_access_flags, max_dest_rd_atomic, min_rnr_timer,
@@ -63,10 +69,16 @@ struct sn_qp {
 	u64 zc_address;
 	bool zc_read_armed, zc_held, zc_read_staged, response_fallback, zc_read_fault;
 	bool zc_read_reply_ready;
-	bool send_staged;
+	bool send_staged, zc_op;
+	u32 stripe_point, stripe_offset, rx_stripe_point, rx_stripe_received;
+	struct sn_mr *rx_stripe_mr;
+	u64 rx_stripe_address;
+	bool rx_zc_landed;
 	u8 zc_send_fault;
 	bool zc_ready_held;
 	struct sn_header zc_held_header;
+	u64 zc_tx_moved_ns, zc_rx_moved_ns;
+	bool zc_tx_stall_noted, zc_rx_stall_noted;
 };
 struct packet { u8 data[SN_FRAME]; size_t bytes; };
 union ib_gid { u8 raw[16]; };
@@ -84,6 +96,8 @@ struct sn_device {
 	struct packet packets[SN_RING_SIZE];
 	unsigned int head, count, sends, recvs, errors, placements, read_samples;
 	enum ib_wc_status last_error;
+	/* Receive completions an RDMA WRITE with immediate produced, in order. */
+	u32 imms[64], imm_lens[64]; unsigned int imm_recvs;
 	u64 bad_frames, send_bytes, write_bytes, read_bytes;
 	u64 zc_bursts, zc_retries, zc_aborts, zc_tx_bursts;
 	u64 zc_read_retx, zc_read_dup_inflight, zc_read_rearm, zc_seq_ahead, zc_seq_stale;
@@ -95,6 +109,8 @@ struct sn_device {
 	u64 ack_seen, ack_dropped;
 	u64 version_mismatch, zc_read_probe;
 	u64 zc_send_refused, zc_send_fallback;
+	u64 zc_burst_stalls;
+	u64 stripe_ops, stripe_tx_bytes, stripe_rx_bytes;
 	/* Set when this side's queued burst was stranded by the peer stopping and
 	 * restarting its data RX ring underneath it. Observed on hardware: the ring
 	 * then never drains and its frames never land, for the rest of the boot. */
@@ -156,7 +172,8 @@ static struct sn_mr *sn_mr_get(struct sn_qp *q, u32 key, u64 address, u32 length
 static void sn_mr_put(struct sn_mr *m) { if (m) { assert(m->users); m->users--; } }
 static int sn_mr_copy(struct sn_mr *m, u64 address, void *data, u32 length, bool to_mr)
 {
-	assert(m && m->users && sn_range(m->base, m->size, address, length));
+	if (!m) return length ? -EFAULT : 0;	/* a receive with no scatter entry */
+	assert(m->users && sn_range(m->base, m->size, address, length));
 	if (to_mr) memcpy(m->data + address - m->base, data, length);
 	else memcpy(data, m->data + address - m->base, length);
 	return 0;
@@ -168,7 +185,13 @@ static int sn_complete(struct sn_qp *q, struct sn_wqe *w, bool receive, enum ib_
 	if (d->check_ids && !status)
 		assert(w->id == (receive ? d->recvs : d->sends) + 1);
 	if (status) { d->last_error = status; d->errors++; }
-	else if (receive) d->recvs++;
+	else if (receive) {
+		d->recvs++;
+		if (w->opcode == SN_WRITE_IMM) {
+			assert(d->imm_recvs < 64);
+			d->imms[d->imm_recvs] = w->imm; d->imm_lens[d->imm_recvs++] = length;
+		} else assert(!w->imm);
+	}
 	else d->sends++;
 	return 0;
 }
@@ -198,6 +221,11 @@ void sn_peer_version_mismatch(struct sn_device *d, unsigned int version);
 unsigned int sn_zc_read_fault;
 unsigned int sn_zc_send_fault;
 unsigned int sn_ack_drop;
+unsigned int sn_zc_threshold = SN_ZC_SEND_THRESHOLD;
+unsigned int sn_stripe_percent, sn_stripe_inflight = 16;
+/* The control TX ring's queue is the modeled packet queue; every MR has CPU bytes. */
+static unsigned int sn_ring_tx_queued(struct sn_device *d) { return d->count; }
+static const void *sn_mr_cpu(struct sn_mr *m, u64 address) { return m->data + (address - m->base); }
 #define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
 #define WRITE_ONCE(x, v) (*(volatile __typeof__(x) *)&(x) = (v))
 #include "../verbs/protocol.c"
@@ -250,7 +278,8 @@ int sn_data_send_burst(struct sn_device *d, struct sn_qp *q)
 {
 	struct sn_wqe *w = &q->sq[q->sq_head];
 
-	return sn_data_burst(d, w->mr, w->address, w->length, &q->zc_offset);
+	return sn_data_burst(d, w->mr, w->address,
+			     q->stripe_point ? q->stripe_point : w->length, &q->zc_offset);
 }
 int sn_data_response_burst(struct sn_device *d, struct sn_qp *q)
 {
@@ -341,8 +370,8 @@ static struct sn_device *endpoint(u32 qpn, u32 peer_qpn, u64 sequence, u64 peer_
 	assert(q->outgoing && q->incoming && q->read_snapshot && q->read_incoming);
 	q->next_sequence = sequence; q->receive.expected = peer_sequence;
 	for (i = 0; i < 2; i++) {
-		d->mr[i] = (struct sn_mr){calloc(1, SN_MR_BYTES), (u64)(i + 1) * SN_MR_BYTES,
-			SN_MR_BYTES, i + 1, 7, 0};
+		d->mr[i] = (struct sn_mr){calloc(1, TEST_MR_BYTES), (u64)(i + 1) * TEST_MR_BYTES,
+			TEST_MR_BYTES, i + 1, 7, 0};
 		assert(d->mr[i].data);
 	}
 	return d;
@@ -362,7 +391,7 @@ static void post(struct sn_device *d, u32 opcode, u32 length)
 	assert(q->sq_count < SN_QUEUE_DEPTH);
 	w = &q->sq[(q->sq_head + q->sq_count++) % SN_QUEUE_DEPTH];
 	*w = (struct sn_wqe){&d->mr[0], q->sq_count, d->mr[0].base + (q->sq_count - 1) * SN_MESSAGE,
-		opcode == SN_SEND ? 0 : d->mr[1].base, length, opcode == SN_SEND ? 0 : 2, opcode, IB_SEND_SIGNALED};
+		opcode == SN_SEND ? 0 : d->mr[1].base, length, opcode == SN_SEND ? 0 : 2, opcode, IB_SEND_SIGNALED, 0};
 	w->mr->users++;
 	q->progress_deadline = now + 30000000000ULL;
 }
@@ -481,8 +510,8 @@ static void test_gating_window(void)
 	a->ready.paths_active = 1;
 	for (i = 0; i < 1000 && (a->sends < 4 || b->sends < 4); i++) step(a, b, NULL, NULL);
 	assert(a->sends == 4 && b->sends == 4 && a->recvs == 4 && b->recvs == 4);
-	assert(!memcmp(a->mr[1].data, b->mr[0].data, SN_MR_BYTES));
-	assert(!memcmp(b->mr[1].data, a->mr[0].data, SN_MR_BYTES));
+	assert(!memcmp(a->mr[1].data, b->mr[0].data, TEST_MR_BYTES));
+	assert(!memcmp(b->mr[1].data, a->mr[0].data, TEST_MR_BYTES));
 	assert(!a->errors && !b->errors);
 	release(a); release(b);
 	puts("ok 4 - no TX before activated readiness; bidirectional four by 2 MiB queue progress");
@@ -1700,9 +1729,459 @@ static void test_keepalive_is_not_activity(void)
 	release(a); release(b);
 	puts("ok 40 - a received SN_CREDIT (the keepalive) is not activity; a real operation is");
 }
+/* v3: an RDMA WRITE with immediate as gufo's TP2 posts it. */
+static void post_imm(struct sn_device *d, u32 length, u32 imm)
+{
+	post(d, SN_WRITE_IMM, length);
+	d->qp->sq[(d->qp->sq_head + d->qp->sq_count - 1) % SN_QUEUE_DEPTH].imm = imm;
+}
+/* A receive posted with no scatter entry: what a WRITE with immediate consumes. */
+static void receive_none(struct sn_device *d)
+{
+	struct sn_qp *q = d->qp;
+
+	assert(q->rq_count < SN_QUEUE_DEPTH);
+	q->rq[(q->rq_head + q->rq_count++) % SN_QUEUE_DEPTH] = (struct sn_wqe){ .id = q->rq_count };
+}
+static void run_until(struct sn_device *a, struct sn_device *b, unsigned int sends, int *drop_b)
+{
+	unsigned int i;
+
+	for (i = 0; i < 5000 && a->sends < sends && !a->errors && !b->errors; i++) {
+		flush_inflight(a);
+		step(a, b, NULL, drop_b);
+	}
+}
+static struct sn_device *psn_pair(struct sn_device **b, u64 psn)
+{
+	struct sn_device *a = zc_pair(b);
+
+	a->qp->next_sequence = (*b)->qp->receive.expected = psn;
+	(*b)->qp->next_sequence = a->qp->receive.expected = psn;
+	return a;
+}
+static void test_write_imm_staged(void)
+{
+	struct sn_device *b, *a = zc_pair(&b);
+	int drop_ack = SN_ACK;
+	unsigned int i;
+
+	memset(a->mr[0].data, 0x2c, 10240);
+	post_imm(a, 10240, 0x11223344);
+	for (i = 0; i < 5; i++) step(a, b, NULL, NULL);	/* nothing posted: RNR */
+	assert(!a->sends && !b->recvs && b->rnr_sent && !b->write_bytes && !a->errors);
+	receive_none(b); receive_none(b);
+	run_until(a, b, 1, NULL);
+	assert(a->sends == 1 && b->recvs == 1 && b->imm_recvs == 1 && !a->errors && !b->errors);
+	assert(b->imms[0] == 0x11223344 && b->imm_lens[0] == 10240);
+	assert(!memcmp(a->mr[0].data, b->mr[1].data, 10240));
+	assert(b->write_bytes == 10240 && !b->send_bytes && !b->zc_bursts);
+	/* A lost ACK replays the operation: it is placed and consumes a receive once. */
+	memset(a->mr[0].data, 0x3d, 10240);
+	post_imm(a, 10240, 0);
+	run_until(a, b, 2, &drop_ack);
+	assert(a->sends == 2 && b->recvs == 2 && b->imm_recvs == 2 && !a->errors && !b->errors);
+	assert(!drop_ack && !b->imms[1] && b->imm_lens[1] == 10240 && !b->qp->rq_count);
+	assert(!memcmp(a->mr[0].data, b->mr[1].data, 10240));
+	assert(!a->mr[0].users && !b->mr[1].users);
+	release(a); release(b);
+	puts("ok 41 - staged WRITE with immediate: RNR until a receive is posted, then placed once and completed with the immediate");
+}
+static void test_write_imm_zc(void)
+{
+	struct sn_device *b, *a = zc_pair(&b);
+
+	memset(a->mr[0].data, 0x4e, SN_MESSAGE);
+	post_imm(a, SN_MESSAGE, 0xa1b2c3d4);
+	step(a, b, NULL, NULL); step(a, b, NULL, NULL);	/* descriptor refused RNR */
+	assert(b->rnr_sent && !b->qp->zc_expect && !a->sends);
+	receive_none(b);
+	run_until(a, b, 1, NULL);
+	assert(a->sends == 1 && b->imm_recvs == 1 && b->imms[0] == 0xa1b2c3d4 &&
+	       b->imm_lens[0] == SN_MESSAGE && b->zc_bursts == 1 && b->write_bytes == SN_MESSAGE);
+	assert(!memcmp(a->mr[0].data, b->mr[1].data, SN_MESSAGE));
+	/* Lost and late ZC_READY: the retransmitted descriptor carries the same
+	 * immediate and the burst still lands and completes exactly once. */
+	for (unsigned int k = 0; k < 2; k++) {
+		sn_zc_send_fault = 1;
+		memset(a->mr[0].data, 0x50 + k, SN_MESSAGE);
+		receive_none(b); post_imm(a, SN_MESSAGE, 100 + k);
+		run_until(a, b, 2 + k, NULL);
+		sn_zc_send_fault = 0;
+		assert(a->sends == 2 + k && b->imm_recvs == 2 + k && b->imms[1 + k] == 100 + k);
+		assert(!memcmp(a->mr[0].data, b->mr[1].data, SN_MESSAGE) && !a->errors && !b->errors);
+	}
+	assert(a->zc_send_fault_injected == 2 && b->zc_bursts == 3);
+	assert(!a->mr[0].users && !b->mr[1].users && !b->qp->rq_count);
+	release(a); release(b);
+	puts("ok 42 - zero-copy WRITE with immediate: RNR at the descriptor, burst into the remote MR, one receive completed");
+}
+static void test_large_message_psn0(void)
+{
+	struct sn_device *b, *a = psn_pair(&b, 0);
+	const u32 big = 48U << 20;
+	unsigned int i;
+
+	/* gufo starts both PSNs at 0 and prefills in messages of up to 48 MiB. */
+	for (i = 0; i < big; i++) a->mr[0].data[i] = (u8)(i * 7 + (i >> 12));
+	receive_none(b); post_imm(a, big, 7);
+	run_until(a, b, 1, NULL);
+	assert(a->sends == 1 && b->imm_recvs == 1 && b->imms[0] == 7 && b->imm_lens[0] == big);
+	assert(!memcmp(a->mr[0].data, b->mr[1].data, big) && b->zc_bursts == 1);
+	assert(a->qp->next_sequence == 1 && b->qp->receive.expected == 1);
+	/* Sequence 0 is just the first: a staged SEND at PSN 0 works the same way. */
+	release(a); release(b);
+	a = psn_pair(&b, 0);
+	memset(a->mr[0].data, 0x61, 4096);
+	receive(b, 4096); post(a, SN_SEND, 4096);
+	run_until(a, b, 1, NULL);
+	assert(a->sends == 1 && b->recvs == 1 && !b->imm_recvs && !a->errors);
+	/* Above SN_MESSAGE only the data plane can carry it: without it the WR
+	 * fails with a length error instead of overrunning the staging buffers. */
+	a->zdata = false;
+	receive_none(b); post_imm(a, SN_MESSAGE + SN_FRAME, 8);
+	run_until(a, b, 2, NULL);
+	assert(a->errors && a->last_error == IB_WC_LOC_LEN_ERR && !b->imm_recvs && !b->errors);
+	release(a); release(b);
+	puts("ok 43 - a 48 MiB zero-copy WRITE with immediate from PSN 0; above 2 MiB without the data plane fails LOC_LEN");
+}
+static void test_queue_depth(void)
+{
+	struct sn_device *b, *a = zc_pair(&b);
+	unsigned int k;
+
+	assert(SN_QUEUE_DEPTH == 16);
+	for (k = 0; k < SN_QUEUE_DEPTH; k++) receive_none(b);
+	for (k = 0; k < SN_QUEUE_DEPTH; k++) {
+		memset(a->mr[0].data + k * SN_MESSAGE, 0x10 + k, 10240);
+		post_imm(a, 10240, 1000 + k);
+	}
+	assert(a->qp->sq_count == SN_QUEUE_DEPTH && b->qp->rq_count == SN_QUEUE_DEPTH);
+	run_until(a, b, SN_QUEUE_DEPTH, NULL);
+	assert(a->sends == SN_QUEUE_DEPTH && b->imm_recvs == SN_QUEUE_DEPTH && !a->errors && !b->errors);
+	for (k = 0; k < SN_QUEUE_DEPTH; k++) assert(b->imms[k] == 1000 + k);
+	assert(b->mr[1].data[0] == 0x10 + SN_QUEUE_DEPTH - 1);	/* the last write landed last */
+	release(a); release(b);
+	puts("ok 44 - sixteen queued WRITEs with immediate complete in order against sixteen scatter-less receives");
+}
+static void test_rnr_unlimited(void)
+{
+	struct sn_device *b, *a = zc_pair(&b);
+	unsigned int i;
+
+	a->qp->attr.rnr_retry = 7;				/* gufo's setting */
+	post_imm(a, 512, 3);
+	for (i = 0; i < 40; i++) step(a, b, NULL, NULL);	/* far more than 7 RNRs */
+	assert(!a->errors && !a->sends && b->rnr_sent > 7 && !a->qp->rnr_retries);
+	receive_none(b);
+	run_until(a, b, 1, NULL);
+	assert(a->sends == 1 && b->imm_recvs == 1 && !a->errors);
+	release(a); release(b);
+	a = zc_pair(&b);					/* a finite budget still ends */
+	post_imm(a, 512, 3);
+	for (i = 0; i < 40 && !a->errors; i++) step(a, b, NULL, NULL);
+	assert(a->errors == 1 && a->last_error == IB_WC_RNR_RETRY_EXC_ERR && a->qp->rnr_retries == 3);
+	release(a); release(b);
+	puts("ok 45 - rnr_retry 7 retries RNR without limit; 3 still fails RNR_RETRY_EXC after three");
+}
+static void test_zc_threshold(void)
+{
+	struct sn_device *b, *a = zc_pair(&b);
+
+	/* The default keeps TP-sized SENDs and WRITEs staged, up to 1 MiB. */
+	assert(sn_zc_threshold == SN_ZC_SEND_THRESHOLD);
+	memset(a->mr[0].data, 0x70, SN_ZC_SEND_THRESHOLD);
+	receive(b, SN_ZC_SEND_THRESHOLD); post(a, SN_SEND, SN_ZC_SEND_THRESHOLD);
+	run_until(a, b, 1, NULL);
+	assert(a->sends == 1 && !a->zc_send_ops && !b->zc_bursts);
+	/* Raised to the staged limit: a 2 MiB SEND and WRITE stay staged too. */
+	sn_zc_threshold = SN_MESSAGE;
+	zc_op(a, b, SN_SEND, 0x71, 2);
+	zc_op(a, b, SN_WRITE, 0x72, 3);
+	assert(!a->zc_send_ops && !b->zc_bursts && b->send_bytes == SN_MESSAGE + SN_ZC_SEND_THRESHOLD);
+	/* READ ignores it: above SN_ZC_THRESHOLD it goes zero-copy regardless. */
+	memset(b->mr[1].data, 0x74, 2 * SN_ZC_THRESHOLD);
+	post(a, SN_READ, 2 * SN_ZC_THRESHOLD);
+	run_until(a, b, 4, NULL);
+	assert(a->sends == 4 && a->zc_read_ops == 1 && a->zc_bursts == 1);
+	assert(!memcmp(a->mr[0].data, b->mr[1].data, 2 * SN_ZC_THRESHOLD));
+	/* Above SN_MESSAGE a message can only go zero-copy, whatever the setting. */
+	sn_zc_threshold = 0xffffffffU;
+	receive_none(b); post_imm(a, SN_MESSAGE + SN_FRAME, 9);
+	run_until(a, b, 5, NULL);
+	assert(a->sends == 5 && b->zc_bursts == 1 && b->imm_lens[0] == SN_MESSAGE + SN_FRAME);
+	/* A change in mid-operation does not move it: the path is latched at start. */
+	sn_zc_threshold = SN_ZC_SEND_THRESHOLD;
+	memset(a->mr[0].data, 0x73, SN_MESSAGE);
+	receive(b, SN_MESSAGE); post(a, SN_SEND, SN_MESSAGE);
+	step(a, b, NULL, NULL);				/* starts zero-copy */
+	assert(a->qp->zc_op && a->qp->zc_state != SN_ZC_NONE);
+	sn_zc_threshold = SN_MESSAGE;
+	run_until(a, b, 6, NULL);
+	assert(a->sends == 6 && b->zc_bursts == 2 && !a->errors && !b->errors);
+	assert(!memcmp(a->mr[0].data, b->mr[1].data, SN_MESSAGE));
+	sn_zc_threshold = SN_ZC_SEND_THRESHOLD;
+	release(a); release(b);
+	puts("ok 46 - zc_threshold (default 1 MiB) keeps SEND/WRITE up to it staged, never above 2 MiB, never READ, and never moves a started operation");
+}
+/* A striped operation, start to finish; the caller has posted any receive. */
+static void stripe_op(struct sn_device *a, struct sn_device *b, u32 opcode, u32 length,
+		      u8 fill, unsigned int sends)
+{
+	unsigned int i;
+
+	for (i = 0; i < length; i++) a->mr[0].data[i] = (u8)(fill + i * 13 + (i >> 12));
+	if (opcode == SN_WRITE_IMM) post_imm(a, length, fill);
+	else post(a, opcode, length);
+	run_until(a, b, sends, NULL);
+	assert(a->sends == sends && !a->errors && !b->errors);
+	assert(!memcmp(a->mr[0].data, b->mr[1].data, length));
+}
+static void test_striping(void)
+{
+	struct sn_device *b, *a = zc_pair(&b);
+	const u32 big = 48U << 20;
+	u64 framed;
+
+	sn_stripe_percent = 50;
+	/* WRITE with immediate, gufo's prefill size: half bursts, half framed. The
+	 * burst lands at once in this model, and completion waits for the frames. */
+	receive_none(b);
+	memset(a->mr[0].data, 0x11, big);
+	post_imm(a, big, 0x11);
+	for (int i = 0; i < 8; i++) step(a, b, NULL, NULL);
+	assert(b->qp->rx_zc_landed && !b->qp->zc_expect && !b->imm_recvs && !a->sends);
+	assert(b->qp->rx_stripe_received && b->qp->rx_stripe_received < big / 2);
+	run_until(a, b, 1, NULL);
+	assert(a->sends == 1 && !memcmp(a->mr[0].data, b->mr[1].data, big));
+	for (unsigned i = 0; i < big; i++) a->mr[0].data[i] = (u8)(0x11 + i * 13 + (i >> 12));
+	framed = big - ((big / 2) & ~(SN_FRAME - 1));
+	assert(a->stripe_ops == 1 && a->stripe_tx_bytes == framed && b->stripe_rx_bytes == framed);
+	assert(b->imm_recvs == 1 && b->imms[0] == 0x11 && b->imm_lens[0] == big);
+	assert(b->zc_bursts == 1 && b->write_bytes == big && !b->mr[1].users);
+	/* SEND and WRITE, at a size that is not a frame multiple. */
+	receive(b, 3 * SN_MESSAGE);
+	stripe_op(a, b, SN_SEND, 3 * SN_MESSAGE - 777, 0x22, 2);
+	assert(b->recvs == 2 && b->send_bytes == 3 * SN_MESSAGE - 777);
+	stripe_op(a, b, SN_WRITE, 3 * SN_MESSAGE - 777, 0x33, 3);
+	assert(a->stripe_ops == 3 && b->zc_bursts == 3 && !b->qp->rq_count);
+	/* The framed part finishes first: the burst lands slowly in chunks, and
+	 * completion waits for it. */
+	sn_stripe_percent = 10;
+	a->zc_defer = 64 * 1024;
+	receive_none(b);
+	memset(a->mr[0].data, 0x44, 4 * SN_MESSAGE);
+	post_imm(a, 4 * SN_MESSAGE, 0x44);
+	while (!b->errors && (!b->qp->rx_stripe_point ||
+	       b->qp->rx_stripe_received < 4 * SN_MESSAGE - b->qp->rx_stripe_point)) {
+		flush_inflight(a); step(a, b, NULL, NULL);
+	}
+	assert(b->qp->zc_expect && b->qp->zc_received < b->qp->zc_total && b->imm_recvs == 1);
+	run_until(a, b, 4, NULL);
+	assert(a->sends == 4 && !memcmp(a->mr[0].data, b->mr[1].data, 4 * SN_MESSAGE));
+	assert(b->imm_recvs == 2 && b->imm_lens[1] == 4 * SN_MESSAGE && a->stripe_ops == 4);
+	a->zc_defer = 0;
+	/* READs never stripe; 2 MiB SENDs and WRITEs stay staged below the threshold. */
+	memset(b->mr[1].data, 0x55, SN_MESSAGE);
+	post(a, SN_READ, SN_MESSAGE);
+	run_until(a, b, 5, NULL);
+	assert(a->sends == 5 && a->stripe_ops == 4 && !memcmp(a->mr[0].data, b->mr[1].data, SN_MESSAGE));
+	sn_stripe_percent = 0;
+	release(a); release(b);
+	puts("ok 47 - striping: SEND/WRITE/WRITE_IMM split across both rings land byte-for-byte and complete once, whichever part finishes last");
+}
+static void test_striping_recovery(void)
+{
+	struct sn_device *b, *a = zc_pair(&b);
+	unsigned int i, k;
+
+	sn_stripe_percent = 40;
+	/* Lost, then late, ZC_READY: no stripe frame goes out before the READY that
+	 * armed the receiver, and the retransmitted descriptor names the same split. */
+	for (k = 0; k < 2; k++) {
+		sn_zc_send_fault = 1;
+		receive_none(b);
+		stripe_op(a, b, SN_WRITE_IMM, 2 * SN_MESSAGE, 0x60 + k, 1 + k);
+		sn_zc_send_fault = 0;
+	}
+	assert(a->zc_send_fault_injected == 2 && b->imm_recvs == 2);
+	/* RNR at the descriptor: nothing is framed until a receive is posted. */
+	{
+		u64 before = b->stripe_rx_bytes, sent = a->stripe_tx_bytes;
+
+		post_imm(a, 2 * SN_MESSAGE, 9);
+		for (i = 0; i < 4; i++) step(a, b, NULL, NULL);
+		assert(b->rnr_sent && b->stripe_rx_bytes == before && a->stripe_tx_bytes == sent);
+		assert(a->sends == 2);
+	}
+	receive_none(b);
+	run_until(a, b, 3, NULL);
+	assert(a->sends == 3 && b->imm_recvs == 3 && !a->errors && !b->errors);
+	/* Lost ACKs: the probe is answered from the retained replay, once. */
+	sn_ack_drop = 2;
+	for (k = 0; k < 3; k++) {
+		receive_none(b);
+		stripe_op(a, b, SN_WRITE_IMM, 2 * SN_MESSAGE, 0x70 + k, 4 + k);
+	}
+	sn_ack_drop = 0;
+	assert(b->ack_dropped && b->imm_recvs == 6 && a->zc_ack_probe);
+	/* A SEND refused for an unaligned receive is resent staged, unsplit. */
+	memset(a->mr[0].data, 0x7e, SN_MESSAGE + SN_FRAME);
+	post_receive_at(b, b->mr[1].base + 16, SN_MESSAGE);
+	post(a, SN_SEND, SN_MESSAGE);
+	sn_zc_threshold = SN_ZC_THRESHOLD;			/* 2 MiB goes zero-copy */
+	run_until(a, b, 7, NULL);
+	sn_zc_threshold = SN_ZC_SEND_THRESHOLD;
+	assert(a->sends == 7 && b->zc_send_refused == 1 && a->zc_send_fallback == 1);
+	assert(!memcmp(a->mr[0].data, b->mr[1].data + 16, SN_MESSAGE) && !a->errors && !b->errors);
+	sn_stripe_percent = 0;
+	release(a); release(b);
+	puts("ok 48 - striped operations survive lost and late READYs, RNR and lost ACKs; a refused SEND is resent staged and unsplit");
+}
+static void test_striping_violations(void)
+{
+	struct sn_device *b, *a = zc_pair(&b);
+	int drop = SN_STRIPE;
+	unsigned int i;
+	struct sn_header h;
+	sn_u8 buf[SN_FRAME];
+
+	/* A missing framed fragment cannot be waited out on a lossless ring: the
+	 * next one's offset proves it, and the receiver fails the QP rather than
+	 * completing a message with a hole in it. */
+	sn_stripe_percent = 50;
+	receive_none(b); post_imm(a, 2 * SN_MESSAGE, 1);
+	for (i = 0; i < 400 && !b->errors; i++) { flush_inflight(a); step(a, b, &drop, NULL); }
+	assert(!drop && b->errors && b->last_error == IB_WC_REM_INV_REQ_ERR && !b->imm_recvs);
+	sn_stripe_percent = 0;
+	release(a); release(b);
+	/* The sender's ACK probe arriving while only framed bytes are outstanding
+	 * (the burst landed) is a duplicate, not a violation; the stripes then
+	 * complete the operation. */
+	a = zc_pair(&b);
+	sn_stripe_percent = 50;
+	receive_none(b); post_imm(a, 2 * SN_MESSAGE, 2);
+	for (i = 0; i < 3; i++) step(a, b, NULL, NULL);
+	assert(b->qp->rx_zc_landed && !b->imm_recvs);
+	{
+		struct sn_header p = sn_zc_descriptor(a->qp, &a->qp->sq[a->qp->sq_head]);
+
+		assert(p.offset == b->qp->rx_stripe_point && !sn_encode(buf, sizeof(buf), &p));
+		sn_engine_receive(b, buf, SN_HEADER);
+		assert(!b->errors && b->zc_desc_dup == 1);
+	}
+	run_until(a, b, 1, NULL);
+	assert(a->sends == 1 && b->imm_recvs == 1 && !a->errors && !b->errors);
+	sn_stripe_percent = 0;
+	release(a); release(b);
+	/* A stripe for no striped operation in progress is refused the same way. */
+	a = zc_pair(&b);
+	h = sn_out_header(a->qp, SN_STRIPE);
+	h.sequence = a->qp->next_sequence; h.total = 2 * SN_FRAME; h.offset = SN_FRAME;
+	h.length = 64;
+	memset(buf + SN_HEADER, 0, 64);
+	assert(!sn_encode(buf, sizeof(buf), &h));
+	sn_engine_receive(b, buf, SN_HEADER + 64);
+	assert(b->errors && b->last_error == IB_WC_REM_INV_REQ_ERR);
+	release(a); release(b);
+	puts("ok 49 - a lost or stray stripe frame fails the QP, a probe during the framed part does not; never a message with a hole");
+}
+static void test_striping_both_ways(void)
+{
+	struct sn_device *b, *a = zc_pair(&b);
+	const u32 len = 3 * SN_MESSAGE;
+	unsigned int i, k;
+
+	/* gufo's pattern: each side writes with immediate into the other at the
+	 * same time, both striped; a READ from one side is interleaved. */
+	sn_stripe_percent = 50;
+	for (k = 0; k < 3; k++) {
+		for (i = 0; i < len; i++) {
+			a->mr[0].data[i] = (u8)(k + i * 7);
+			b->mr[0].data[i] = (u8)(k + i * 11 + 1);
+		}
+		receive_none(a); receive_none(b);
+		post_imm(a, len, 10 + k); post_imm(b, len, 20 + k);
+		for (i = 0; i < 2000 && (a->sends < 2 * k + 1 || b->sends < k + 1) && !a->errors && !b->errors; i++) {
+			flush_inflight(a); flush_inflight(b); step(a, b, NULL, NULL);
+		}
+		assert(b->sends == k + 1 && !a->errors && !b->errors);
+		assert(!memcmp(a->mr[0].data, b->mr[1].data, len) && !memcmp(b->mr[0].data, a->mr[1].data, len));
+		assert(a->imms[k] == 20 + k && b->imms[k] == 10 + k);
+		/* A READ from b's source while nothing else is in flight. */
+		memset(b->mr[1].data, 0x90 + k, SN_MESSAGE);
+		post(a, SN_READ, SN_MESSAGE);
+		for (i = 0; i < 2000 && a->sends < 2 * k + 2 && !a->errors; i++) {
+			flush_inflight(a); flush_inflight(b); step(a, b, NULL, NULL);
+		}
+		assert(a->sends == 2 * k + 2 && !memcmp(a->mr[0].data, b->mr[1].data, SN_MESSAGE));
+	}
+	assert(a->stripe_ops == 3 && b->stripe_ops == 3 && a->imm_recvs == 3 && b->imm_recvs == 3);
+	sn_stripe_percent = 0;
+	release(a); release(b);
+	puts("ok 50 - striped WRITEs with immediate both ways at once, with READs between, land byte-for-byte");
+}
+/* Unbind both sides so the wire handshake has to pair them again. */
+static void unbind(struct sn_device *a, struct sn_device *b)
+{
+	a->ready = (struct sn_readiness){7, 0, 0, 0, 1, 1, 1, 0, 1};
+	b->ready = (struct sn_readiness){9, 0, 0, 0, 1, 1, 1, 0, 1};
+	a->qp->bound = b->qp->bound = false;
+	a->qp->binding.local_generation = 0xaa; b->qp->binding.local_generation = 0xbb;
+	a->qp->binding.peer_generation = b->qp->binding.peer_generation = 0;
+	a->qp->binding.peer_qpn = b->qp->binding.peer_qpn = 0;
+	a->qp->binding.peer_epoch = b->qp->binding.peer_epoch = 0;
+	a->qp->binding.local_epoch = 7; b->qp->binding.local_epoch = 9;
+}
+static void test_rtr_responder(void)
+{
+	struct sn_device *b, *a = zc_pair(&b);
+	unsigned int i;
+
+	/* perftest's one-way bandwidth tests leave the passive QP in RTR. It has
+	 * no SQ PSN yet (any value here), and it still pairs and responds. */
+	unbind(a, b);
+	/* RTS attributes are unset in RTR: modify_qp sets them with RTS. */
+	b->qp->attr.qp_state = IB_QPS_RTR; b->qp->attr.sq_psn = 0x123;
+	b->qp->attr.timeout = b->qp->attr.retry_cnt = b->qp->attr.rnr_retry = 0;
+	for (i = 0; i < 64 && !(a->qp->bound && b->qp->bound); i++) step(a, b, NULL, NULL);
+	assert(a->qp->bound && b->qp->bound && sn_ready(&a->ready) && sn_ready(&b->ready));
+	zc_op(a, b, SN_WRITE, 0x21, 1);				/* zero-copy WRITE */
+	memset(a->mr[0].data, 0x22, 3000);
+	post(a, SN_WRITE, 3000); run_until(a, b, 2, NULL);	/* staged WRITE */
+	assert(a->sends == 2 && !memcmp(a->mr[0].data, b->mr[1].data, 3000));
+	/* A zero-copy READ response from RTR, landing over many passes: the
+	 * responder's own READ_ACK wait must not use the unset RTS timeout. */
+	memset(b->mr[1].data, 0x23, SN_MESSAGE);
+	b->zc_defer = SN_MESSAGE / 32;
+	post(a, SN_READ, SN_MESSAGE);
+	for (i = 0; i < 400 && a->sends < 3 && !a->errors && !b->errors; i++) {
+		flush_inflight(b); step(a, b, NULL, NULL);
+	}
+	b->zc_defer = 0;
+	assert(a->sends == 3 && !memcmp(a->mr[0].data, b->mr[1].data, SN_MESSAGE));
+	assert(!a->errors && !b->errors);
+	/* Moving to RTS later, with the SQ PSN the requester expects, it sends too. */
+	b->qp->attr.qp_state = IB_QPS_RTS; b->qp->attr.sq_psn = 200; b->qp->next_sequence = 200;
+	b->qp->attr.timeout = 14; b->qp->attr.retry_cnt = b->qp->attr.rnr_retry = 3;
+	memset(b->mr[0].data, 0x24, 3000);
+	post(b, SN_WRITE, 3000);
+	for (i = 0; i < 100 && !b->sends; i++) step(a, b, NULL, NULL);
+	assert(b->sends == 1 && !memcmp(b->mr[0].data, a->mr[1].data, 3000) && !a->errors);
+	release(a); release(b);
+	/* The direction that is checkable still is: a requester whose SQ PSN is
+	 * not the responder's RQ PSN never pairs with it. */
+	a = zc_pair(&b);
+	unbind(a, b);
+	b->qp->attr.qp_state = IB_QPS_RTR; b->qp->attr.rq_psn = 999; b->qp->receive.expected = 999;
+	for (i = 0; i < 64; i++) step(a, b, NULL, NULL);
+	assert(sn_ready(&a->ready) && sn_ready(&b->ready) && !a->qp->bound && !b->qp->bound);
+	release(a); release(b);
+	puts("ok 51 - a QP in RTR pairs as a responder and serves WRITE and READ; a mismatched RQ PSN still never pairs");
+}
 int main(void)
 {
-	puts("1..40");
+	puts("1..51");
 	test_send(); test_write_read(); test_failures(); test_gating_window();
 	test_control_overflow(); test_handshake();
 	test_zc(); test_zc_rnr(); test_zc_retry_ready(); test_zc_retry_burst();
@@ -1730,6 +2209,10 @@ int main(void)
 	test_read_ack_probe();
 	test_wire_version_mismatch();
 	test_keepalive_is_not_activity();
+	test_write_imm_staged(); test_write_imm_zc(); test_large_message_psn0();
+	test_queue_depth(); test_rnr_unlimited(); test_zc_threshold();
+	test_striping(); test_striping_recovery(); test_striping_violations();
+	test_striping_both_ways(); test_rtr_responder();
 	assert(!warnings);
 	return 0;
 }

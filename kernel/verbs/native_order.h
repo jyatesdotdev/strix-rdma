@@ -30,7 +30,8 @@ static inline int sn_same_operation(const struct sn_header *a,
 			 (b->opcode == SN_SEND || b->opcode == SN_ZC_SEND);
 
 	return (a->opcode == b->opcode || read_class || send_class) && a->sequence == b->sequence &&
-	       a->total == b->total && a->address == b->address && a->rkey == b->rkey;
+	       a->total == b->total && a->address == b->address && a->rkey == b->rkey &&
+	       a->imm == b->imm;
 }
 /* Binding and wire validation MUST precede this operation-level check. */
 static inline enum sn_fragment_result
@@ -85,12 +86,17 @@ static inline sn_u64 sn_rnr_timeout_ns(unsigned int timer)
 	};
 	return timer < 32 ? (sn_u64)usec[timer] * 1000 : 0;
 }
-/* Limit counts retransmissions after the initial attempt. */
+/* Limit counts retransmissions after the initial attempt; verbs allows 0..7. */
 static inline int sn_retry_take(unsigned int *used, unsigned int limit)
 {
-	if (limit > 6 || *used >= limit)
+	if (limit > 7 || *used >= limit)
 		return 0;
 	++*used;
 	return 1;
+}
+/* An rnr_retry of 7 means retry without limit (IB spec); retry_cnt 7 is seven. */
+static inline int sn_rnr_retry_take(unsigned int *used, unsigned int limit)
+{
+	return limit == 7 || sn_retry_take(used, limit);
 }
 #endif

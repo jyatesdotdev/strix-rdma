@@ -165,8 +165,9 @@ the next message can be produced while the previous one is on the link.
 `kernel/verbs/` implements the same ring substrate as an `ib_device` with
 uverbs objects, so an unmodified rdma-core application can use it. Its limits
 are explicit and enforced rather than approximated: one context/PD/RC QP per
-device, SQ4/RQ4, one SGE per WR, four MRs of at most 8 MiB, MTU 4096,
-SEND/RECV plus software READ/WRITE capped at 2 MiB. `ZEROCOPY_VERBS.md`
+device, SQ16/RQ16, one SGE per send WR, four MRs of at most 256 MiB, MTU
+4096, SEND/RECV, WRITE, WRITE with immediate and READ, staged up to 2 MiB and
+SEND/WRITE zero-copy up to 64 MiB (wire version 3, enough for gufo's TP2). `ZEROCOPY_VERBS.md`
 documents the scheduling and zero-copy work that made it competitive;
 `NATIVE_VERBS.md` documents the full contract and the remaining acceptance
 gates.

@@ -46,8 +46,14 @@ int sn_complete(struct sn_qp *q, struct sn_wqe *w, bool receive,
 	wc->wr_id = w->id; wc->status = status;
 	wc->qp = sn_wc_qp(sn_dev(q->ib.device), q->ib.qp_num);
 	WRITE_ONCE(wc->qp->qp_num, q->ib.qp_num);
-	wc->opcode = receive ? IB_WC_RECV : w->opcode == SN_READ ? IB_WC_RDMA_READ :
-		     w->opcode == SN_WRITE ? IB_WC_RDMA_WRITE : IB_WC_SEND;
+	if (receive && w->opcode == SN_WRITE_IMM) {
+		wc->opcode = IB_WC_RECV_RDMA_WITH_IMM;
+		wc->wc_flags = IB_WC_WITH_IMM;
+		wc->ex.imm_data = (__force __be32)w->imm;
+	} else {
+		wc->opcode = receive ? IB_WC_RECV : w->opcode == SN_READ ? IB_WC_RDMA_READ :
+			     sn_write_opcode(w->opcode) ? IB_WC_RDMA_WRITE : IB_WC_SEND;
+	}
 	wc->byte_len = length;
 	/* d->lock orders completed placement before CQ publication; cq->lock
 	 * orders the entry before the count a lockless poll_cq reads. */
@@ -123,7 +129,7 @@ static int sn_query_port(struct ib_device *ib, u32 port, struct ib_port_attr *a)
 	a->phys_state = a->state == IB_PORT_ACTIVE ? IB_PORT_PHYS_STATE_LINK_UP : IB_PORT_PHYS_STATE_DISABLED;
 	a->max_mtu = a->active_mtu = IB_MTU_4096;
 	a->gid_tbl_len = a->pkey_tbl_len = 1;
-	a->max_msg_sz = SN_MESSAGE;
+	a->max_msg_sz = SN_MAX_MESSAGE;
 	/* No protocol capability bits, negotiated speed, width or IB link claims. */
 	mutex_unlock(&d->lock);
 	return 0;
@@ -371,7 +377,9 @@ static int sn_modify_qp(struct ib_qp *ib, struct ib_qp_attr *a, int mask, struct
 		    a->max_dest_rd_atomic > 1 || a->min_rnr_timer != 12 ||
 		    rdma_ah_get_port_num(&a->ah_attr) != 1 ||
 		    rdma_ah_get_ah_flags(&a->ah_attr) != IB_AH_GRH ||
-		    grh->sgid_index || grh->flow_label || grh->traffic_class || grh->hop_limit != 64 ||
+		    /* Any hop limit: the link is one point-to-point hop, so the value
+		     * means nothing here. gufo sends 64, perftest 255. */
+		    grh->sgid_index || grh->flow_label || grh->traffic_class ||
 		    rdma_ah_get_sl(&a->ah_attr) || rdma_ah_get_static_rate(&a->ah_attr) ||
 		    memcmp(&grh->dgid, &d->peer_gid, sizeof(d->peer_gid))) goto out;
 		q->attr.path_mtu = a->path_mtu; q->attr.dest_qp_num = a->dest_qp_num;
@@ -385,8 +393,10 @@ static int sn_modify_qp(struct ib_qp *ib, struct ib_qp_attr *a, int mask, struct
 	} else if (q->attr.qp_state == IB_QPS_RTR && a->qp_state == IB_QPS_RTS) {
 		required |= IB_QP_SQ_PSN | IB_QP_TIMEOUT | IB_QP_RETRY_CNT |
 			    IB_QP_RNR_RETRY | IB_QP_MAX_QP_RD_ATOMIC;
+		/* rnr_retry 7 is unlimited (sn_rnr_retry_take); the 30 s progress
+		 * watchdog still bounds a peer that never posts a receive. */
 		if (mask != required || a->sq_psn > SN_PSN_MAX || a->timeout != 14 ||
-		    a->retry_cnt > 6 || a->rnr_retry > 6 || a->max_rd_atomic > 1) goto out;
+		    a->retry_cnt > 7 || a->rnr_retry > 7 || a->max_rd_atomic > 1) goto out;
 		q->attr.sq_psn = a->sq_psn; q->attr.timeout = a->timeout;
 		q->attr.retry_cnt = a->retry_cnt; q->attr.rnr_retry = a->rnr_retry;
 		q->attr.max_rd_atomic = a->max_rd_atomic;
@@ -419,16 +429,27 @@ static int sn_post_send(struct ib_qp *ib, const struct ib_send_wr *wr, const str
 		struct sn_wqe w = {0};
 		const struct ib_sge *s = wr->sg_list;
 		if (d->dead || q->destroying || q->attr.qp_state != IB_QPS_RTS) { ret = -EINVAL; break; }
-		if (wr->opcode != IB_WR_SEND && wr->opcode != IB_WR_RDMA_WRITE && wr->opcode != IB_WR_RDMA_READ) { ret = -EOPNOTSUPP; break; }
+		if (wr->opcode != IB_WR_SEND && wr->opcode != IB_WR_RDMA_WRITE &&
+		    wr->opcode != IB_WR_RDMA_WRITE_WITH_IMM && wr->opcode != IB_WR_RDMA_READ) { ret = -EOPNOTSUPP; break; }
 		if (wr->send_flags & ~(IB_SEND_SIGNALED | IB_SEND_FENCE)) { ret = -EOPNOTSUPP; break; }
 		if (wr->opcode == IB_WR_RDMA_READ && !q->attr.max_rd_atomic) { ret = -EINVAL; break; }
-		if (wr->num_sge != 1 || !s || s->length > SN_MESSAGE) { ret = -EINVAL; break; }
+		/* A READ can fall back to the staged path, so it stops at SN_MESSAGE.
+		 * Anything larger than SN_MESSAGE can only go zero-copy, which needs a
+		 * frame-aligned source and, for a WRITE, destination. */
+		if (wr->num_sge != 1 || !s ||
+		    s->length > (wr->opcode == IB_WR_RDMA_READ ? SN_MESSAGE : SN_MAX_MESSAGE) ||
+		    (s->length > SN_MESSAGE && ((s->addr & (SN_FRAME - 1)) ||
+		     (wr->opcode != IB_WR_SEND && (rdma_wr(wr)->remote_addr & (SN_FRAME - 1)))))) {
+			ret = -EINVAL; break;
+		}
 		if (q->sq_count == q->init.cap.max_send_wr) { ret = -ENOMEM; break; }
 		w.mr = sn_mr_get(q, s->lkey, s->addr, s->length, wr->opcode == IB_WR_RDMA_READ ? IB_ACCESS_LOCAL_WRITE : 0);
 		if (!w.mr) { ret = -EACCES; break; }
 		w.id = wr->wr_id; w.address = s->addr; w.length = s->length;
 		w.flags = wr->send_flags;
-		w.opcode = wr->opcode == IB_WR_SEND ? SN_SEND : wr->opcode == IB_WR_RDMA_READ ? SN_READ : SN_WRITE;
+		w.opcode = wr->opcode == IB_WR_SEND ? SN_SEND : wr->opcode == IB_WR_RDMA_READ ? SN_READ :
+			   wr->opcode == IB_WR_RDMA_WRITE_WITH_IMM ? SN_WRITE_IMM : SN_WRITE;
+		if (w.opcode == SN_WRITE_IMM) w.imm = (__force u32)wr->ex.imm_data;
 		if (w.opcode != SN_SEND) {
 			w.remote_address = rdma_wr(wr)->remote_addr; w.rkey = rdma_wr(wr)->rkey;
 			if (!w.rkey || w.remote_address > U64_MAX - w.length) {
@@ -455,11 +476,19 @@ static int sn_post_recv(struct ib_qp *ib, const struct ib_recv_wr *wr, const str
 		struct sn_wqe w = {0};
 		const struct ib_sge *s = wr->sg_list;
 		if (d->dead || q->destroying || q->attr.qp_state == IB_QPS_RESET || q->attr.qp_state == IB_QPS_ERR) { ret = -EINVAL; break; }
-		if (wr->num_sge != 1 || !s || s->length > SN_MESSAGE) { ret = -EINVAL; break; }
+		/* No scatter entry is a zero-length receive: what an RDMA WRITE with
+		 * immediate consumes. A receive above SN_MESSAGE must be frame
+		 * aligned, because only the zero-copy path can fill it and the
+		 * staged resend of a refused SEND could not. */
+		if (wr->num_sge > 1 || (wr->num_sge && (!s || s->length > SN_MAX_MESSAGE ||
+		    (s->length > SN_MESSAGE && (s->addr & (SN_FRAME - 1)))))) { ret = -EINVAL; break; }
 		if (q->rq_count == q->init.cap.max_recv_wr) { ret = -ENOMEM; break; }
-		w.mr = sn_mr_get(q, s->lkey, s->addr, s->length, IB_ACCESS_LOCAL_WRITE);
-		if (!w.mr) { ret = -EACCES; break; }
-		w.id = wr->wr_id; w.address = s->addr; w.length = s->length;
+		w.id = wr->wr_id;
+		if (wr->num_sge) {
+			w.mr = sn_mr_get(q, s->lkey, s->addr, s->length, IB_ACCESS_LOCAL_WRITE);
+			if (!w.mr) { ret = -EACCES; break; }
+			w.address = s->addr; w.length = s->length;
+		}
 		q->rq[(q->rq_head + q->rq_count) % SN_QUEUE_DEPTH] = w;
 		q->rq_count++;
 	}
@@ -474,7 +503,7 @@ static ssize_t native_stats_show(struct device *dev, struct device_attribute *at
 	ssize_t n;
 
 	mutex_lock(&d->lock);
-	n = sysfs_emit(buf, "tx_frames %llu\nrx_frames %llu\nbad_frames %llu\nplaced_send_bytes %llu\nplaced_write_bytes %llu\nplaced_read_bytes %llu\nzc_bursts %llu\nzc_retries %llu\nzc_aborts %llu\npoll_passes %llu\npoll_sleeps %llu\npoll_wake_kick %llu\npoll_wake_tick %llu\nsched_calls %llu\nrnr_sent %llu\nzc_read_retx %llu\nzc_read_dup_inflight %llu\nzc_read_rearm %llu\nzc_seq_ahead %llu\nzc_seq_stale %llu\nzc_read_dup_posting %llu\nzc_read_dup_undrained %llu\nzc_read_fallback %llu\nzc_read_fallback_served %llu\nzc_fb_wait_midpost %llu\nzc_fb_wait_drain %llu\nzc_fb_reserve %llu\nzc_read_req_drop %llu\nzc_resp_retry_exc %llu\nzc_resp_start_exc %llu\nzc_read_ops %llu\nzc_read_fault_injected %llu\nzc_send_ops %llu\nzc_send_fault_injected %llu\nzc_desc_dup %llu\nzc_ack_probe %llu\nmax_pass_gap_us %llu\nack_dropped %llu\nzc_send_refused %llu\nzc_send_fallback %llu\nversion_mismatch %llu\nzc_read_probe %llu\n",
+	n = sysfs_emit(buf, "tx_frames %llu\nrx_frames %llu\nbad_frames %llu\nplaced_send_bytes %llu\nplaced_write_bytes %llu\nplaced_read_bytes %llu\nzc_bursts %llu\nzc_retries %llu\nzc_aborts %llu\npoll_passes %llu\npoll_sleeps %llu\npoll_wake_kick %llu\npoll_wake_tick %llu\nsched_calls %llu\nrnr_sent %llu\nzc_read_retx %llu\nzc_read_dup_inflight %llu\nzc_read_rearm %llu\nzc_seq_ahead %llu\nzc_seq_stale %llu\nzc_read_dup_posting %llu\nzc_read_dup_undrained %llu\nzc_read_fallback %llu\nzc_read_fallback_served %llu\nzc_fb_wait_midpost %llu\nzc_fb_wait_drain %llu\nzc_fb_reserve %llu\nzc_read_req_drop %llu\nzc_resp_retry_exc %llu\nzc_resp_start_exc %llu\nzc_read_ops %llu\nzc_read_fault_injected %llu\nzc_send_ops %llu\nzc_send_fault_injected %llu\nzc_desc_dup %llu\nzc_ack_probe %llu\nmax_pass_gap_us %llu\nack_dropped %llu\nzc_send_refused %llu\nzc_send_fallback %llu\nversion_mismatch %llu\nzc_read_probe %llu\nzc_burst_stalls %llu\nstripe_ops %llu\nstripe_tx_bytes %llu\nstripe_rx_bytes %llu\n",
 		d->tx_frames, d->rx_frames, d->bad_frames, d->send_bytes,
 		d->write_bytes, d->read_bytes, d->zc_bursts, d->zc_retries, d->zc_aborts,
 		d->poll_passes, d->poll_sleeps, d->poll_wake_kick, d->poll_wake_tick,
@@ -488,7 +517,8 @@ static ssize_t native_stats_show(struct device *dev, struct device_attribute *at
 		d->zc_send_ops, d->zc_send_fault_injected, d->zc_desc_dup,
 		d->zc_ack_probe, div_u64(d->max_pass_gap_ns, NSEC_PER_USEC),
 		d->ack_dropped, d->zc_send_refused, d->zc_send_fallback,
-		d->version_mismatch, d->zc_read_probe);
+		d->version_mismatch, d->zc_read_probe, d->zc_burst_stalls,
+		d->stripe_ops, d->stripe_tx_bytes, d->stripe_rx_bytes);
 	n += sysfs_emit_at(buf, n,
 		"zdata %d\ndata_tx_head %u\ndata_tx_tail %u\ndata_rx_head %u\n"
 		"data_rx_tail %u\nzdata_posted %u\n",
@@ -542,7 +572,8 @@ static ssize_t sn_snap_emit(char *buf, ssize_t n, const char *p,
 /* Frozen stall snapshots (see struct sn_stall_snap): "drain" is the
  * responder's latest wait for its data TX ring under a READ fallback, "err" the
  * latest QP error other than a flush, "tmo" the latest zero-copy ACK or
- * retransmit timeout. response is active/sent/fallback/offset. */
+ * retransmit timeout, "burst" the latest burst that stopped moving for
+ * SN_BURST_STALL_NS. response is active/sent/fallback/offset. */
 static ssize_t stall_snap_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct sn_device *d = sn_dev(container_of(dev, struct ib_device, dev));
@@ -553,6 +584,7 @@ static ssize_t stall_snap_show(struct device *dev, struct device_attribute *attr
 	n = sn_snap_emit(buf, 0, "drain", &d->snap_drain, now);
 	n = sn_snap_emit(buf, n, "err", &d->snap_err, now);
 	n = sn_snap_emit(buf, n, "tmo", &d->snap_tmo, now);
+	n = sn_snap_emit(buf, n, "burst", &d->snap_burst, now);
 	mutex_unlock(&d->lock);
 	return n;
 }

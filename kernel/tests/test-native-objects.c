@@ -32,6 +32,9 @@ typedef uint64_t u64;
 #define IB_ACCESS_REMOTE_WRITE 2
 #define IB_ACCESS_REMOTE_READ 4
 #define SN_ACCESS_FLAGS (IB_ACCESS_LOCAL_WRITE | IB_ACCESS_REMOTE_WRITE | IB_ACCESS_REMOTE_READ)
+/* include/uapi/rdma/ib_user_ioctl_verbs.h: optional bits 20..29, relaxed ordering first. */
+#define IB_ACCESS_RELAXED_ORDERING (1 << 20)
+#define IB_ACCESS_OPTIONAL (((1 << 29) << 1) - 1 - ((1 << 20) - 1))
 #define PAGE_SIZE 4096ULL
 #define PAGE_MASK (~(PAGE_SIZE - 1))
 #define PAGE_ALIGN(x) (((x) + PAGE_SIZE - 1) & PAGE_MASK)
@@ -49,10 +52,15 @@ typedef uint64_t u64;
 #define IB_WR_SEND 0
 #define IB_WR_RDMA_WRITE 1
 #define IB_WR_RDMA_READ 2
+#define IB_WR_RDMA_WRITE_WITH_IMM 3
 #define IB_WC_SEND 0
 #define IB_WC_RDMA_WRITE 1
 #define IB_WC_RDMA_READ 2
 #define IB_WC_RECV 3
+#define IB_WC_RECV_RDMA_WITH_IMM 4
+#define IB_WC_WITH_IMM 2
+#define __force
+typedef uint32_t __be32;
 struct list_head { struct list_head *next, *prev; };
 static void list_add_tail(struct list_head *n, struct list_head *h)
 { n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n; }
@@ -75,7 +83,8 @@ enum ib_event_type { IB_EVENT_CQ_ERR, IB_EVENT_QP_FATAL };
 enum ib_cq_notify_flags { UNUSED_NOTIFY_ENUM };
 struct ib_event { struct ib_device *device; enum ib_event_type event;
 	union { struct ib_cq *cq; struct ib_qp *qp; } element; };
-struct ib_wc { u64 wr_id; enum ib_wc_status status; struct ib_qp *qp; unsigned opcode, byte_len; };
+struct ib_wc { u64 wr_id; enum ib_wc_status status; struct ib_qp *qp; unsigned opcode, byte_len, wc_flags;
+	union { __be32 imm_data; } ex; };
 struct device { int dummy; };
 struct scatterlist { int dummy; };
 enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE, DMA_FROM_DEVICE };
@@ -119,19 +128,21 @@ static int dma_buf_vmap_unlocked(struct dma_buf *b, struct iosys_map *map)
 struct sn_mr { struct ib_mr ib; struct list_head entry; u64 base, size, pinned;
 	u32 access, users; int map_nents; struct device *map_dev; struct fake_umem *umem;
 	struct ib_umem_dmabuf *dmabuf; struct iosys_map vmap;
-	struct scatterlist *cur_sg; unsigned cur_idx; u64 cur_off; };
-struct sn_wqe { struct sn_mr *mr; u64 id, address, remote_address; u32 length, flags, opcode, rkey; };
+	struct scatterlist *cur_sg; unsigned cur_idx; u64 cur_off; void *vaddr; };
+static unsigned kvunmaps;
+static void vunmap(void *p) { assert(p); kvunmaps++; }
+struct sn_wqe { struct sn_mr *mr; u64 id, address, remote_address; u32 length, flags, opcode, rkey, imm; };
 struct sn_cq { struct ib_cq ib; int lock; struct ib_wc entries[SN_MAX_CQE]; unsigned head, count, notify; bool failed; };
 struct sn_qp { struct ib_qp ib; struct { int qp_state; unsigned max_rd_atomic; } attr;
 	struct { struct { unsigned max_send_wr, max_recv_wr; } cap; } init;
-	struct sn_wqe sq[4], rq[4]; unsigned sq_head, sq_count, rq_head, rq_count;
+	struct sn_wqe sq[SN_QUEUE_DEPTH], rq[SN_QUEUE_DEPTH]; unsigned sq_head, sq_count, rq_head, rq_count;
 	bool all_signaled, bound, destroying; u64 progress_deadline; };
 struct sn_device { struct ib_device ib; int lock; bool dead;
 	struct list_head mrs; unsigned mr_count; u64 pinned, key_serial; struct ib_qp wc_qp[2];
 	struct tb_service *service; };
 struct ib_sge { u64 addr; u32 length, lkey; };
 struct ib_send_wr { const struct ib_send_wr *next; u64 wr_id;
-	int opcode, send_flags, num_sge; struct ib_sge *sg_list; };
+	int opcode, send_flags, num_sge; struct ib_sge *sg_list; union { __be32 imm_data; } ex; };
 struct ib_rdma_wr { struct ib_send_wr wr; u64 remote_addr; u32 rkey; };
 struct ib_recv_wr { const struct ib_recv_wr *next; u64 wr_id; int num_sge; struct ib_sge *sg_list; };
 #define rdma_wr(w) container_of(w, struct ib_rdma_wr, wr)
@@ -193,7 +204,7 @@ static void post_and_lifetime(void)
 	assert(qp.sq_count == 1 && mr->users == 1 && scheduled == 1);
 	assert(sn_dereg_mr(&mr->ib, NULL) == -EBUSY && !unpins && d.mr_count == 1);
 	recv[0] = (struct ib_recv_wr){ .wr_id = 101, .sg_list = &sg, .num_sge = 1, .next = &recv[1] };
-	recv[1] = recv[0]; recv[1].next = NULL; recv[1].num_sge = 0;
+	recv[1] = recv[0]; recv[1].next = NULL; recv[1].num_sge = 2;
 	assert(sn_post_recv(&qp.ib, recv, &rbad) == -EINVAL && rbad == &recv[1]);
 	assert(qp.rq_count == 1 && mr->users == 2);
 	mutex_lock(&d.lock); sn_qp_error(&qp, IB_WC_GENERAL_ERR); mutex_unlock(&d.lock);
@@ -211,6 +222,7 @@ static void keys_and_sizes(void)
 	struct ib_rdma_wr rd = { .wr = { .sg_list = &sg, .num_sge = 1, .opcode = IB_WR_RDMA_READ }, .rkey = 18, .remote_addr = 2000 };
 	const struct ib_send_wr *bad;
 	setup();
+	/* Above SN_MESSAGE needs a frame-aligned source; 1000 is not. */
 	sg.length = SN_MESSAGE+1; assert(sn_post_send(&qp.ib, &wr, &bad) == -EINVAL && bad == &wr);
 	sg.length = SN_MESSAGE; sg.lkey = 16; assert(sn_post_send(&qp.ib, &wr, &bad) == -EACCES);
 	sg.lkey = 17; sg.addr = UINT64_MAX; assert(sn_post_send(&qp.ib, &wr, &bad) == -EACCES);
@@ -300,18 +312,18 @@ static void mr_release_kinds(void)
 	char backing[8];
 
 	setup();
-	mr->map_nents = 3; dma_unmaps = vunmaps = 0;
+	mr->map_nents = 3; mr->vaddr = &kvunmaps; dma_unmaps = vunmaps = kvunmaps = 0;
 	cleanup();
-	assert(dma_unmaps == 1 && !vunmaps);
+	assert(dma_unmaps == 1 && !vunmaps && kvunmaps == 1);
 	setup();
 	gpu = calloc(1, sizeof(*gpu)); assert(gpu);
 	gpu->attach = &att;
 	free(mr->umem); mr->umem = &gpu->umem; mr->dmabuf = gpu;
-	mr->map_nents = 5; mr->vmap.vaddr = backing; dma_unmaps = vunmaps = 0;
+	mr->map_nents = 5; mr->vmap.vaddr = backing; dma_unmaps = vunmaps = kvunmaps = 0;
 	assert(!sn_dereg_mr(&mr->ib, NULL));
-	assert(unpins == 1 && !dma_unmaps && vunmaps == 1 && !d.mr_count && !d.pinned);
+	assert(unpins == 1 && !dma_unmaps && vunmaps == 1 && !kvunmaps && !d.mr_count && !d.pinned);
 	free(gpu);
-	puts("ok 5 - MR release: CPU MR dma-unmapped, GPU (DMA-BUF) MR vunmapped and never dma-unmapped");
+	puts("ok 5 - MR release: CPU MR dma-unmapped and its kernel mapping dropped, GPU (DMA-BUF) MR vunmapped and never dma-unmapped");
 }
 /* sn_reg_user_mr_dmabuf(): validation happens before any import; the import
  * targets the NHI's DMA device; the slot and quota reserved across the unlocked
@@ -339,6 +351,9 @@ static void dmabuf_registration(void)
 	assert(PTR_ERR(sn_reg_user_mr_dmabuf(&pd, 0, 4096, 0x10000, 3,
 		IB_ACCESS_REMOTE_WRITE, NULL, NULL)) == -EINVAL);
 	assert(PTR_ERR(sn_reg_user_mr_dmabuf(&pd, 0, 4096, 0x10000, 3, 0x100, NULL, NULL)) == -EOPNOTSUPP);
+	/* An optional hint is ignored, not refused, and not recorded. */
+	assert(PTR_ERR(sn_reg_user_mr_dmabuf(&pd, 0, 4096, 0x10000, 3,
+		IB_ACCESS_REMOTE_WRITE | IB_ACCESS_RELAXED_ORDERING, NULL, NULL)) == -EINVAL);
 	assert(PTR_ERR(sn_reg_user_mr_dmabuf(&pd, 0, 4096, UINT64_MAX & PAGE_MASK, 3, rw, NULL, NULL)) == -EINVAL);
 	assert(!imports && d.mr_count == 1 && d.pinned == SN_MR_BYTES && !d.lock);
 	/* Import, vmap and mid-import death all return the reservation. */
@@ -353,22 +368,83 @@ static void dmabuf_registration(void)
 	import_kills = NULL; d.dead = false;
 	assert(imports == 3 && d.mr_count == 1 && d.pinned == SN_MR_BYTES && !d.lock && d.key_serial == 40);
 	/* Success: NHI device, exporter mapping, accounting, distinct key. */
-	ib = sn_reg_user_mr_dmabuf(&pd, 0x200000, 3 * 4096 + 1, 0x7f0000000000ULL, 3, rw, NULL, NULL);
+	ib = sn_reg_user_mr_dmabuf(&pd, 0x200000, 3 * 4096 + 1, 0x7f0000000000ULL, 3,
+				   rw | IB_ACCESS_RELAXED_ORDERING, NULL, NULL);
 	assert(!IS_ERR(ib) && import_dev == &nhi_dev);
 	g = container_of(ib, struct sn_mr, ib);
 	assert(g->dmabuf == &import_umem && g->umem == &import_umem.umem && g->vmap.vaddr == vmap_backing);
 	assert(g->map_dev == &nhi_dev && g->map_nents == 7 && g->base == 0x7f0000000000ULL);
 	assert(ib->lkey == 41 && ib->rkey == 41 && g->size == 3 * 4096 + 1 && g->pinned == 4 * 4096);
+	assert(g->access == rw);
 	assert(d.mr_count == 2 && d.pinned == SN_MR_BYTES + 4 * 4096 && !d.lock);
-	/* Quota: three more 8 MiB MRs do not fit the 32 MiB aggregate. */
-	assert(!IS_ERR(sn_reg_user_mr_dmabuf(&pd, 0, SN_MR_BYTES, 0x100000000ULL, 4, rw, NULL, NULL)));
-	assert(!IS_ERR(sn_reg_user_mr_dmabuf(&pd, 0, SN_MR_BYTES, 0x200000000ULL, 5, rw, NULL, NULL)));
-	assert(PTR_ERR(sn_reg_user_mr_dmabuf(&pd, 0, SN_MR_BYTES, 0x300000000ULL, 6, rw, NULL, NULL)) == -ENOMEM);
+	/* Quota: a second 256 MiB MR does not fit the 512 MiB aggregate, a smaller
+	 * one does, and then the MR count is the limit. */
+	assert(PTR_ERR(sn_reg_user_mr_dmabuf(&pd, 0, SN_MR_BYTES, 0x100000000ULL, 4, rw, NULL, NULL)) == -ENOMEM);
+	assert(!IS_ERR(sn_reg_user_mr_dmabuf(&pd, 0, SN_MR_BYTES / 2, 0x100000000ULL, 4, rw, NULL, NULL)));
+	assert(!IS_ERR(sn_reg_user_mr_dmabuf(&pd, 0, 4096, 0x200000000ULL, 5, rw, NULL, NULL)));
+	assert(PTR_ERR(sn_reg_user_mr_dmabuf(&pd, 0, 4096, 0x300000000ULL, 6, rw, NULL, NULL)) == -ENOMEM);
 	assert(d.mr_count == 4 && !d.lock);
-	puts("ok 6 - GPU (DMA-BUF) MR registration: validation first, NHI attach device, reservation returned on every failure");
+	puts("ok 6 - GPU (DMA-BUF) MR registration: validation first, optional hints ignored, NHI attach device, reservation returned on every failure");
+}
+/* v3 verbs: RDMA WRITE with immediate, receives with no scatter entry, and the
+ * size rules -- above SN_MESSAGE only aligned zero-copy buffers, READs never. */
+static void write_imm_and_limits(void)
+{
+	struct ib_sge sg = { .addr = 4096, .length = 10240, .lkey = 17 };
+	struct ib_rdma_wr wi = { .wr = { .wr_id = 7, .sg_list = &sg, .num_sge = 1,
+		.opcode = IB_WR_RDMA_WRITE_WITH_IMM, .send_flags = IB_SEND_SIGNALED },
+		.rkey = 18, .remote_addr = 0x700000000000ULL };
+	struct ib_recv_wr none = { .wr_id = 50 }, two = { .wr_id = 51, .sg_list = &sg, .num_sge = 2 };
+	struct ib_recv_wr one = { .wr_id = 52, .sg_list = &sg, .num_sge = 1 };
+	const struct ib_send_wr *bad;
+	const struct ib_recv_wr *rbad;
+	struct sn_wqe w = { .id = 9, .opcode = SN_WRITE_IMM, .flags = IB_SEND_SIGNALED };
+	struct ib_wc wc[4];
+	setup();
+	qp.init.cap.max_send_wr = qp.init.cap.max_recv_wr = SN_QUEUE_DEPTH;
+	wi.wr.ex.imm_data = 0x04030201;
+	assert(!sn_post_send(&qp.ib, &wi.wr, &bad));
+	assert(qp.sq[0].opcode == SN_WRITE_IMM && qp.sq[0].imm == 0x04030201 &&
+	       qp.sq[0].rkey == 18 && qp.sq[0].remote_address == 0x700000000000ULL);
+	wi.wr.opcode = IB_WR_RDMA_WRITE; assert(!sn_post_send(&qp.ib, &wi.wr, &bad));
+	assert(qp.sq[1].opcode == SN_WRITE && !qp.sq[1].imm);
+	/* Zero-copy-only sizes: aligned source and destination, never a READ. */
+	wi.wr.opcode = IB_WR_RDMA_WRITE_WITH_IMM; sg.length = SN_MAX_MESSAGE;
+	assert(!sn_post_send(&qp.ib, &wi.wr, &bad));
+	sg.length = SN_MAX_MESSAGE + 1; assert(sn_post_send(&qp.ib, &wi.wr, &bad) == -EINVAL);
+	sg.length = SN_MESSAGE + 1; wi.remote_addr += 64; assert(sn_post_send(&qp.ib, &wi.wr, &bad) == -EINVAL);
+	wi.remote_addr -= 64; sg.addr = 4096 + 64; assert(sn_post_send(&qp.ib, &wi.wr, &bad) == -EINVAL);
+	sg.addr = 4096; wi.wr.opcode = IB_WR_RDMA_READ; assert(sn_post_send(&qp.ib, &wi.wr, &bad) == -EINVAL);
+	sg.length = SN_MESSAGE; assert(!sn_post_send(&qp.ib, &wi.wr, &bad));
+	assert(qp.sq_count == 4 && mr->users == 4);
+	/* Receives: none, one or (refused) two scatter entries; large ones aligned. */
+	assert(!sn_post_recv(&qp.ib, &none, &rbad));
+	assert(qp.rq[0].id == 50 && !qp.rq[0].mr && !qp.rq[0].length && mr->users == 4);
+	assert(sn_post_recv(&qp.ib, &two, &rbad) == -EINVAL && rbad == &two);
+	sg.length = SN_MESSAGE + 1; sg.addr = 4096 + 64;
+	assert(sn_post_recv(&qp.ib, &one, &rbad) == -EINVAL);
+	sg.addr = 4096; assert(!sn_post_recv(&qp.ib, &one, &rbad) && mr->users == 5);
+	/* The consumed receive completes as RECV_RDMA_WITH_IMM with the immediate. */
+	mutex_lock(&d.lock);
+	w.imm = 0x04030201; assert(!sn_complete(&qp, &w, true, IB_WC_SUCCESS, 10240));
+	assert(!sn_complete(&qp, &w, false, IB_WC_SUCCESS, 0));
+	w.opcode = 0; w.imm = 0; assert(!sn_complete(&qp, &w, true, IB_WC_SUCCESS, 3));
+	mutex_unlock(&d.lock);
+	assert(sn_poll_cq(&cq.ib, 4, wc) == 3);
+	assert(wc[0].opcode == IB_WC_RECV_RDMA_WITH_IMM && wc[0].wc_flags == IB_WC_WITH_IMM &&
+	       wc[0].ex.imm_data == 0x04030201 && wc[0].byte_len == 10240);
+	assert(wc[1].opcode == IB_WC_RDMA_WRITE && !wc[1].wc_flags);
+	assert(wc[2].opcode == IB_WC_RECV && !wc[2].wc_flags && !wc[2].ex.imm_data);
+	/* Flushing a receive with no MR is safe and still reports it. */
+	mutex_lock(&d.lock); sn_qp_error(&qp, IB_WC_GENERAL_ERR); mutex_unlock(&d.lock);
+	assert(!mr->users && sn_poll_cq(&cq.ib, 4, wc) == 4);
+	assert(wc[0].wr_id == 0 || wc[0].status == IB_WC_GENERAL_ERR);
+	cleanup();
+	puts("ok 7 - WRITE with immediate posts and completes with its immediate; scatter-less receives; zero-copy-only sizes");
 }
 int main(void)
 {
-	puts("1..6"); post_and_lifetime(); keys_and_sizes(); cq_order_notify_overflow();
-	cqe_identity_outlives_qp(); mr_release_kinds(); dmabuf_registration(); return 0;
+	puts("1..7"); post_and_lifetime(); keys_and_sizes(); cq_order_notify_overflow();
+	cqe_identity_outlives_qp(); mr_release_kinds(); dmabuf_registration();
+	write_imm_and_limits(); return 0;
 }

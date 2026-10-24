@@ -28,7 +28,8 @@ libibverbs with a mismatched scratch build.
   retain rdma-core's explicit unsupported-operation defaults.
 - One command per WR under the direction's QP mutex bounds rdma-core's stack
   allocation and preserves the accepted prefix. Only SGE count/pointer safety
-  is checked before marshalling; the kernel validates opcodes, flags, lengths,
+  is checked before marshalling (one SGE per send WR; zero or one per receive,
+  since an RDMA WRITE with immediate consumes a receive with none); the kernel validates opcodes, flags, lengths,
   lkeys/rkeys, PDs, permissions and state. The caller's WR chain is unchanged;
   `bad_wr` refers to the original first rejected WR, not a stack copy.
 - Polling is bounded to64 entries per command and rejects negative counts.

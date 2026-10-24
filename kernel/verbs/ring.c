@@ -366,6 +366,15 @@ int sn_ring_send(struct sn_device *d, struct sn_header *h, const void *payload, 
 	}
 	return ret;
 }
+unsigned int sn_ring_tx_queued(struct sn_device *d)
+{
+	lockdep_assert_held(&d->lock);
+	while (d->tx_head != d->tx_tail &&
+	       sn_slot_done(d, &d->tx[d->tx_tail % SN_RING_SIZE]) &&
+	       !d->tx[d->tx_tail % SN_RING_SIZE].canceled)
+		d->tx_tail++;
+	return d->tx_head - d->tx_tail;
+}
 void sn_ring_receive(struct sn_device *d)
 {
 	int i;
@@ -445,12 +454,14 @@ static int sn_data_burst(struct sn_device *d, struct sn_mr *mr, u64 address,
 	}
 	return 0;
 }
-/* Sender: queue the active SQ operation's payload from its own MR. */
+/* Sender: queue the active SQ operation's payload from its own MR -- up to its
+ * split point when striped, the rest going framed on the control ring. */
 int sn_data_send_burst(struct sn_device *d, struct sn_qp *q)
 {
 	struct sn_wqe *w = &q->sq[q->sq_head];
 
-	return sn_data_burst(d, w->mr, w->address, w->length, &q->zc_offset);
+	return sn_data_burst(d, w->mr, w->address,
+			     q->stripe_point ? q->stripe_point : w->length, &q->zc_offset);
 }
 /* Responder: queue a zero-copy READ response straight from the source MR the
  * request named, which is retained until the READ_ACK. There is no SQ WQE for
@@ -554,7 +565,8 @@ void sn_data_abort(struct sn_device *d)
 }
 void sn_stall_snapshot(struct sn_device *d, struct sn_qp *q, int status)
 {
-	struct sn_stall_snap *s = status < 0 ? &d->snap_tmo :
+	struct sn_stall_snap *s = status == SN_SNAP_BURST ? &d->snap_burst :
+				  status < 0 ? &d->snap_tmo :
 				  status ? &d->snap_err : &d->snap_drain;
 	u64 now = ktime_get_ns(), count = s->count + 1;
 	bool rings;

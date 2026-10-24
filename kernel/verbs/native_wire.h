@@ -21,20 +21,32 @@ typedef uint64_t sn_u64;
 #define SN_MAGIC 0x534e4831U /* SNH1; not compatible with USB4STREAM or TVD1 */
 /* Wire version, carried in every frame header. Version 1 was SEND/WRITE/READ
  * plus their zero-copy forms. Version 2 adds the SN_STAGED refusal status and
- * the SN_READ_PROBE recovery frame. A peer speaking a different version is
+ * the SN_READ_PROBE recovery frame. Version 3 adds RDMA WRITE with immediate
+ * (SN_WRITE_IMM, SN_ZC_WRITE_IMM and the imm field at bytes 100..103), queues
+ * of 16, zero-copy messages up to SN_MAX_MESSAGE, sequence 0 on zero-copy
+ * descriptors (an SQ PSN of 0 is legal), and striping: a zero-copy SEND or
+ * WRITE descriptor's offset may split the message, the bytes from it on
+ * travelling as SN_STRIPE frames on the control ring while the rest bursts on
+ * the data ring. A QP still in RTR binds too, as a responder (SN_BIND_RTR). A peer speaking a different version is
  * refused at the first frame it sends, rather than forming a session that then
  * fails in the middle of an operation: the two builds no longer agree on what
  * these values mean, and only an exact match is safe. */
-#define SN_VERSION 2U
+#define SN_VERSION 3U
 #define SN_HEADER 112U
 #define SN_FRAME 4096U
 #define SN_PAYLOAD (SN_FRAME - SN_HEADER)
+/* Largest message the staged path carries: each QP's staging buffers are this
+ * size. READs, whose zero-copy form falls back to staged, stop here too. */
 #define SN_MESSAGE (2U * 1024U * 1024U)
-#define SN_QUEUE_DEPTH 4U
+/* Largest SEND/WRITE: above SN_MESSAGE only the zero-copy data plane carries
+ * it, so its buffers must be frame aligned (checked at post time). */
+#define SN_MAX_MESSAGE (64U * 1024U * 1024U)
+#define SN_QUEUE_DEPTH 16U
 #define SN_MAX_CQE 64U
 #define SN_MAX_MRS 4U
-#define SN_MR_BYTES (8U * 1024U * 1024U)
-#define SN_PIN_BYTES (32U * 1024U * 1024U)
+#define SN_MR_BYTES (256U * 1024U * 1024U)
+/* Aggregate pin budget: gufo's TP2 registers two 144 MiB windows. */
+#define SN_PIN_BYTES (512U * 1024U * 1024U)
 #define SN_PSN_MAX 0xffffffU
 
 /* Values and byte offsets are a wire contract, never a C structure layout.
@@ -44,8 +56,17 @@ enum sn_opcode {
 	SN_ACK = 5, SN_READ_ACK = 6, SN_CREDIT = 7,
 	SN_HELLO = 8, SN_HELLO_ACK = 9, SN_BIND = 10, SN_BIND_ACK = 11,
 	SN_ZC_SEND = 12, SN_ZC_READY = 13, SN_ZC_WRITE = 14, SN_ZC_READ = 15,
-	SN_READ_PROBE = 16
+	SN_READ_PROBE = 16,
+	/* RDMA WRITE with immediate (v3): a WRITE that also consumes one posted
+	 * receive at the responder and completes it with the immediate. */
+	SN_WRITE_IMM = 17, SN_ZC_WRITE_IMM = 18,
+	/* v3: the framed part of a striped zero-copy operation, placed at its
+	 * offset into the operation the descriptor announced. */
+	SN_STRIPE = 19
 };
+/* BIND/BIND_ACK total: the sender is still in RTR, a responder only, so its
+ * sequence field (its SQ PSN) means nothing yet and is not checked (v3). */
+#define SN_BIND_RTR 0x1U
 /* HELLO/HELLO_ACK capability bits in total: v1 is SEND/WRITE/READ. */
 #define SN_CAPS_V1 0x7U
 #define SN_CAP_ZDATA 0x8U
@@ -56,9 +77,16 @@ enum sn_opcode {
 #define SN_ZC_WAIT	1
 #define SN_ZC_SENDING	2
 #define SN_ZC_SENT	3
-/* SENDs larger than this use the header-less data-ring path when the peer
- * advertised SN_CAP_ZDATA. */
+/* READs larger than this use the header-less data-ring path when the peer
+ * advertised SN_CAP_ZDATA. A READ's staged form snapshots the whole source and
+ * replies through one ring: 26% slower at 2 MiB, so READ keeps this. */
 #define SN_ZC_THRESHOLD	65536
+/* The default of the zc_threshold parameter, the same limit for SEND and WRITE.
+ * Staged up to 1 MiB won both of round twenty's patterns at every size: up to
+ * 2x at the median exchanging both ways at once, as tensor parallelism does,
+ * and no 100-200 ms withheld-frame stalls. One way, zero-copy pulls ahead from
+ * 1 MiB, and 2 MiB bulk keeps its throughput. Not a wire value. */
+#define SN_ZC_SEND_THRESHOLD	(1024U * 1024U)
 enum sn_status {
 	SN_OK = 0, SN_RNR = 1, SN_ACCESS = 2, SN_LENGTH = 3,
 	SN_PROTOCOL = 4,
@@ -73,6 +101,9 @@ struct sn_header {
 	sn_u32 offset, length;
 	sn_u64 address;
 	sn_u32 rkey, status;
+	/* The immediate of SN_WRITE_IMM/SN_ZC_WRITE_IMM, as the verbs caller
+	 * supplied it (already network order there); 0 in every other frame. */
+	sn_u32 imm;
 };
 struct sn_binding {
 	sn_u64 local_epoch, peer_epoch, local_generation, peer_generation;
@@ -145,50 +176,77 @@ static inline int sn_qp_fields_valid(const struct sn_header *h)
 	       h->dst_qpn <= SN_PSN_MAX && h->src_generation &&
 	       h->dst_generation && h->src_epoch && h->dst_epoch;
 }
+static inline int sn_write_opcode(sn_u32 opcode)
+{
+	return opcode == SN_WRITE || opcode == SN_WRITE_IMM;
+}
+/* A zero-copy SEND/WRITE descriptor's offset is 0, or the frame-aligned split
+ * point of a striped operation: bytes from it on arrive as SN_STRIPE frames. */
+static inline int sn_split_valid(const struct sn_header *h)
+{
+	return !h->offset || (!(h->offset & (SN_FRAME - 1)) && h->offset < h->total);
+}
 static inline int sn_header_valid(const struct sn_header *h)
 {
-	if (h->total > SN_MESSAGE || h->length > SN_PAYLOAD ||
+	/* Staged frames assemble in SN_MESSAGE staging buffers, and a READ's
+	 * zero-copy form can fall back to staged: only zero-copy SEND and WRITE
+	 * bursts may describe more. */
+	int staged = h->total <= SN_MESSAGE;
+
+	if (h->total > SN_MAX_MESSAGE || h->length > SN_PAYLOAD ||
 	    h->offset > h->total || h->length > h->total - h->offset)
+		return 0;
+	if (h->imm && h->opcode != SN_WRITE_IMM && h->opcode != SN_ZC_WRITE_IMM)
 		return 0;
 	switch (h->opcode) {
 	case SN_SEND:
 	case SN_READ_REPLY:
 	case SN_WRITE:
-		if (!sn_qp_fields_valid(h)) return 0;
-		if (h->opcode != SN_WRITE && (h->address || h->rkey))
+	case SN_WRITE_IMM:
+		if (!staged || !sn_qp_fields_valid(h)) return 0;
+		if (!sn_write_opcode(h->opcode) && (h->address || h->rkey))
 			return 0;
 		if (h->status || h->ack_sequence ||
 		    (h->total && !h->length) ||
 		    (!h->total && (h->length || h->offset)))
 			return 0;
-		if (h->opcode == SN_WRITE && (!h->rkey ||
+		if (sn_write_opcode(h->opcode) && (!h->rkey ||
 		    h->address > ~(sn_u64)0 - h->total))
 			return 0;
 		return 1;
 	case SN_READ:
-		return sn_qp_fields_valid(h) && !h->length && !h->offset && !h->status &&
-		       !h->ack_sequence && h->rkey &&
+		return staged && sn_qp_fields_valid(h) && !h->length && !h->offset &&
+		       !h->status && !h->ack_sequence && h->rkey &&
 		       h->address <= ~(sn_u64)0 - h->total;
 	case SN_ZC_SEND:
 		/* Zero-copy SEND burst descriptor: total carries the whole message and
 		 * payload follows as header-less frames on the data ring. The landing
 		 * zone is a receive WQE the responder posted, so address/rkey are
 		 * forbidden here exactly as they are for a staged SN_SEND. */
-		return sn_qp_fields_valid(h) && h->total && h->sequence && !h->length &&
-		       !h->offset && !h->address && !h->rkey && !h->status && !h->ack_sequence;
+		return sn_qp_fields_valid(h) && h->total && !h->length && sn_split_valid(h) &&
+		       !h->address && !h->rkey && !h->status && !h->ack_sequence;
 	case SN_ZC_WRITE:
+	case SN_ZC_WRITE_IMM:
 		/* Zero-copy WRITE burst descriptor: same header-less data-ring payload,
 		 * but the responder places it in the requester's named remote MR, so
 		 * address/rkey are required exactly as they are for a staged SN_WRITE. */
-		return sn_qp_fields_valid(h) && h->total && h->sequence && !h->length &&
-		       !h->offset && h->rkey && !h->status && !h->ack_sequence &&
+		return sn_qp_fields_valid(h) && h->total && !h->length && sn_split_valid(h) &&
+		       h->rkey && !h->status && !h->ack_sequence &&
 		       h->address <= ~(sn_u64)0 - h->total;
+	case SN_STRIPE:
+		/* Framed bytes of a striped operation: sequence names it, total
+		 * repeats its length, offset is absolute. Not bounded by the staged
+		 * limit: these place straight into the target, never a staging buffer.
+		 * The split point is a nonzero frame boundary, so a stripe never sits
+		 * at offset 0 the way a staged SEND's first fragment does. */
+		return sn_qp_fields_valid(h) && h->total && h->length && h->offset >= SN_FRAME &&
+		       !h->address && !h->rkey && !h->status && !h->ack_sequence;
 	case SN_ZC_READ:
 		/* Zero-copy READ request: the responder bursts the reply as header-less
 		 * frames from the named source MR, so address/rkey are required exactly
 		 * as they are for a staged SN_READ. The requester arms its own landing
 		 * zone before sending this, so no SN_ZC_READY follows it. */
-		return sn_qp_fields_valid(h) && h->total && h->sequence && !h->length &&
+		return staged && sn_qp_fields_valid(h) && h->total && !h->length &&
 		       !h->offset && h->rkey && !h->status && !h->ack_sequence &&
 		       h->address <= ~(sn_u64)0 - h->total;
 	case SN_ZC_READY:
@@ -203,7 +261,7 @@ static inline int sn_header_valid(const struct sn_header *h)
 		 * zero-copy READ response is never re-burst, so its READ_ACK can only
 		 * be recovered by asking. total is the message length, as in the
 		 * response header it refers to. */
-		return sn_qp_fields_valid(h) && h->sequence && h->total && !h->length &&
+		return staged && sn_qp_fields_valid(h) && h->total && !h->length &&
 		       !h->offset && !h->address && !h->rkey && !h->status &&
 		       !h->ack_sequence;
 	case SN_READ_ACK:
@@ -231,14 +289,14 @@ static inline int sn_header_valid(const struct sn_header *h)
 		       h->dst_qpn <= SN_PSN_MAX && h->src_generation &&
 		       !h->dst_generation && h->src_epoch && h->dst_epoch &&
 		       h->sequence <= SN_PSN_MAX && h->ack_sequence <= SN_PSN_MAX &&
-		       !h->total && !h->offset && !h->length && !h->address &&
+		       !(h->total & ~SN_BIND_RTR) && !h->offset && !h->length && !h->address &&
 		       !h->rkey && !h->status;
 	case SN_BIND_ACK:
 		return h->src_qpn && h->src_qpn <= SN_PSN_MAX && h->dst_qpn &&
 		       h->dst_qpn <= SN_PSN_MAX && h->src_generation &&
 		       h->dst_generation && h->src_epoch && h->dst_epoch &&
 		       h->sequence <= SN_PSN_MAX && h->ack_sequence <= SN_PSN_MAX &&
-		       !h->total && !h->offset && !h->length && !h->address &&
+		       !(h->total & ~SN_BIND_RTR) && !h->offset && !h->length && !h->address &&
 		       !h->rkey && !h->status;
 	default:
 		return 0;
@@ -269,6 +327,7 @@ static inline int sn_encode(sn_u8 *frame, size_t capacity,
 	sn_put64(frame + 80, h->address);
 	sn_put32(frame + 88, h->rkey);
 	sn_put32(frame + 92, h->status);
+	sn_put32(frame + 100, h->imm);
 	sn_put32(frame + 96, sn_crc(frame, SN_HEADER + h->length));
 	return 0;
 }
@@ -281,7 +340,7 @@ static inline int sn_decode(struct sn_header *h, const sn_u8 *p, size_t n)
 	    p[4] != SN_VERSION || p[5] || p[6] || p[7] != SN_HEADER ||
 	    p[9] || p[10] || p[11])
 		return -1;
-	for (i = 100; i < SN_HEADER; i++)
+	for (i = 104; i < SN_HEADER; i++)
 		if (p[i])
 			return -1;
 	if (sn_get32(p + 76) != n - SN_HEADER || sn_get32(p + 96) != sn_crc(p, n))
@@ -294,7 +353,7 @@ static inline int sn_decode(struct sn_header *h, const sn_u8 *p, size_t n)
 	v.sequence = sn_get64(p + 56); v.ack_sequence = sn_get64(p + 64);
 	v.offset = sn_get32(p + 72); v.length = sn_get32(p + 76);
 	v.address = sn_get64(p + 80); v.rkey = sn_get32(p + 88);
-	v.status = sn_get32(p + 92);
+	v.status = sn_get32(p + 92); v.imm = sn_get32(p + 100);
 	if (!sn_header_valid(&v))
 		return -1;
 	*h = v;

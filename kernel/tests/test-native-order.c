@@ -87,13 +87,20 @@ int main(void)
 	assert(sn_rnr_timeout_ns(0) == 655360000);
 	assert(!sn_rnr_timeout_ns(32));
 	puts("ok 3 - exact verbs ACK/RNR timer conversions, including timeout 14 and min_rnr_timer 12");
-	for (i = 0; i <= 6; i++) {
+	for (i = 0; i <= 7; i++) {
 		retries = 0;
 		while (sn_retry_take(&retries, i)) assert(retries <= i);
 		assert(retries == i);
 		assert(!sn_retry_take(&retries, i));
+		if (i == 7) continue;
+		retries = 0;					/* RNR: the same, below 7 */
+		while (sn_rnr_retry_take(&retries, i)) assert(retries <= i);
+		assert(retries == i);
 	}
-	retries = 0; assert(!sn_retry_take(&retries, 7));
-	puts("ok 4 - retries bounded exactly; infinite policy rejected");
+	retries = 0; assert(!sn_retry_take(&retries, 8));
+	/* rnr_retry 7 is the IB spec's "retry forever"; retry_cnt 7 is just seven. */
+	for (i = 0, retries = 0; i < 1000; i++) assert(sn_rnr_retry_take(&retries, 7));
+	assert(!retries);
+	puts("ok 4 - retries bounded exactly up to 7; only rnr_retry 7 is unlimited");
 	return 0;
 }

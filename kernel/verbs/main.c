@@ -142,6 +142,31 @@ unsigned int sn_zc_send_fault;
 module_param_named(zc_send_fault, sn_zc_send_fault, uint, 0644);
 MODULE_PARM_DESC(zc_send_fault,
 	"Diagnostic: lose or delay the ZC_READY of every Nth zero-copy SEND/WRITE (default 0 = off)");
+/* SENDs and WRITEs larger than this go zero-copy, when eligible (frame
+ * aligned, data plane up); READs keep SN_ZC_THRESHOLD. Values above SN_MESSAGE
+ * act as SN_MESSAGE: larger messages can only go zero-copy. Writable at
+ * runtime; each operation latches its path when it starts. Default
+ * SN_ZC_SEND_THRESHOLD (1 MiB); 65536 restores the pre-round-twenty policy. */
+unsigned int sn_zc_threshold = SN_ZC_SEND_THRESHOLD;
+module_param_named(zc_threshold, sn_zc_threshold, uint, 0644);
+MODULE_PARM_DESC(zc_threshold,
+	"Send SENDs/WRITEs larger than this many bytes zero-copy when eligible (default 1048576; above 2 MiB means 2 MiB)");
+/* Striping across both ring pairs (round twenty-one): a zero-copy SEND or
+ * WRITE sends this percentage of its bytes, from the end, as framed SN_STRIPE
+ * frames on the control ring while the rest bursts on the data ring. Each ring
+ * tops out near 10 Gbit/s per direction; 50 balanced them, at 2.4-2.5 GB/s
+ * each way exchanging in both directions and ~1.9 GB/s one way, against
+ * 1.2-1.35 and 1.1 unstriped. 0 disables it; writable at runtime, latched per
+ * operation. stripe_inflight bounds the stripe frames queued on the control TX
+ * ring, so ACKs and READYs never wait behind more than that. */
+unsigned int sn_stripe_percent = 50;
+module_param_named(stripe_percent, sn_stripe_percent, uint, 0644);
+MODULE_PARM_DESC(stripe_percent,
+	"Share (percent) of a zero-copy SEND/WRITE framed on the control ring alongside the data-ring burst (default 50; 0 off)");
+unsigned int sn_stripe_inflight = 16;
+module_param_named(stripe_inflight, sn_stripe_inflight, uint, 0644);
+MODULE_PARM_DESC(stripe_inflight,
+	"Most stripe frames queued on the control TX ring at once (default 16)");
 /* Fault injection for protocol loss recovery: every Nth ACK or READ_ACK this host
  * sends is dropped as if lost on the wire, exercising the sender's ACK probe and
  * the receiver's retained-replay re-ACK at volume. Writable at runtime; 0 (the
