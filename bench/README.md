@@ -165,6 +165,15 @@ apply` on both hosts adds a pinned FIFO poller and steered IRQs; with the
 application pinned elsewhere (`SMOKE_PREFIX='taskset -c 6'`), that removes
 the scheduler's outliers.
 
+For `gufo`'s TP2 exchange exactly (RDMA WRITE with immediate into rotating
+48 MiB windows, from PSN 0, every byte checked), run `strix-verbs-tp2` the same
+way. Add `--slow-us N` to print each slow exchange and which side's write was
+late:
+
+```sh
+SMOKE_BIN=strix-verbs-tp2 SMOKE_FLAGS='--len 10240 --gap-us 200' scripts/run-verbs-smoke.sh 10000
+```
+
 For a whole TP step from GPU memory, use `exchange --tp persist|sync`
 (`make -C ../tools/verbs gpu-kernels` first):
 

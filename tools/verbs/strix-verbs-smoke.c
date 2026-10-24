@@ -693,7 +693,7 @@ int main(int argc, char **argv)
 			argv[2] = argv[0]; argv += 2; argc -= 2;
 		} else if (argc >= 3 && !strcmp(argv[1], "--off")) {
 			char *end = NULL; unsigned long v = strtoul(argv[2], &end, 10);
-			require(end && !*end && v < CHUNK, "--off 0..2097151");
+			require(end && !*end && v < POOL, "--off 0..POOL-1");
 			xfer_off = (unsigned)v;
 			argv[2] = argv[0]; argv += 2; argc -= 2;
 		} else break;
@@ -704,8 +704,15 @@ int main(int argc, char **argv)
 	if (gap_us && !gap_spin)
 		require(!prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0), "PR_SET_TIMERSLACK");
 	if (!recv_off_set) recv_off = xfer_off;
-	require(xfer_off + (unsigned long)xfer_len <= CHUNK && recv_off + (unsigned long)xfer_len <= CHUNK,
-		"--off/--recv-off + --len must fit one 2 MiB slot");
+	/* exchange takes --off anywhere in its buffers (it sends from tx + off into
+	 * two receive slots at rx + off + i * CHUNK): a staged copy's cost grows
+	 * with its offset into the MR. Every other mode works inside one slot. */
+	if (argc >= 7 && !strcmp(argv[6], "exchange"))
+		require(xfer_off + (unsigned long)CHUNK + xfer_len <= POOL,
+			"exchange: --off + 2 MiB + --len must fit the 8 MiB buffer");
+	else
+		require(xfer_off + (unsigned long)xfer_len <= CHUNK && recv_off + (unsigned long)xfer_len <= CHUNK,
+			"--off/--recv-off + --len must fit one 2 MiB slot");
 	if ((argc < 6 || argc > 8) || strcmp(argv[1], "--live") ||
 	    (strcmp(argv[3], "listen") && strcmp(argv[3], "connect"))) {
 		fprintf(stderr, "usage: %s --selftest\n       %s --live strix_nhiN listen|connect explicit-IPv4 TCP-port [bench-iterations | ping [iters] | exchange [iters] | send [iters] | write [iters] | read [iters]]\n       %s [--gpu | --gpu-kernels CODE_OBJECT] [--len N] [--off N] [--linger-ms N] --live ... send|write|read iters\n       %s [--len N] [--gap-us N] --live ... ping|exchange iters   (message size, default 256 B; idle gap between iterations; percentiles)\n       %s --gpu-kernels CODE_OBJECT --tp sync|persist [--len N] --live ... exchange iters   (whole TP step from GPU memory)\n", argv[0], argv[0], argv[0], argv[0], argv[0]);
@@ -907,13 +914,15 @@ int main(int argc, char **argv)
 		struct ibv_send_wr sw = { .wr_id = 2, .sg_list = &ss, .num_sge = 1,
 			.opcode = IBV_WR_SEND, .send_flags = IBV_SEND_SIGNALED }, *sbad = NULL;
 		unsigned long long recvs = 0, sends = 0;
+		unsigned char *rxo = rx + xfer_off;
 
+		ss.addr += xfer_off;
 		require(samples != NULL, "exchange sample buffer");
 		/* The peer finishes an iteration only after receiving ours, so it is
 		 * at most one message ahead: two receives, re-armed on every
 		 * completion, are always enough. */
 		for (unsigned i = 0; i < 2; i++) {
-			rs[i] = (struct ibv_sge){ .addr = (uintptr_t)(rx + i * CHUNK), .length = msg_len, .lkey = rx_mr->lkey };
+			rs[i] = (struct ibv_sge){ .addr = (uintptr_t)(rxo + i * CHUNK), .length = msg_len, .lkey = rx_mr->lkey };
 			rw[i] = (struct ibv_recv_wr){ .wr_id = 10 + i, .sg_list = &rs[i], .num_sge = 1 };
 			verb(ibv_post_recv(qp, &rw[i], &rbad), "exchange prime receive");
 		}
@@ -922,10 +931,10 @@ int main(int argc, char **argv)
 			int64_t start;
 
 			idle_gap();
-			if (tag) { uint64_t v = it; memcpy(tx, &v, sizeof(v)); }
+			if (tag) { uint64_t v = it; memcpy(tx + xfer_off, &v, sizeof(v)); }
 			start = nanoseconds();
 			verb(ibv_post_send(qp, &sw, &sbad), "exchange post send");
-			exchange_wait(cq, qp, rw, msg_len, tag, rx, &recvs, &sends, it, NULL, 0);
+			exchange_wait(cq, qp, rw, msg_len, tag, rxo, &recvs, &sends, it, NULL, 0);
 			samples[it] = nanoseconds() - start;
 		}
 		barrier(fd, 2); /* both finished */
@@ -1244,11 +1253,16 @@ int main(int argc, char **argv)
 	}
 	/* Rejected WRs must not consume a queue slot or create a CQE. */
 	{
-		struct ibv_sge sg = { .addr = (uintptr_t)tx, .length = CHUNK+1, .lkey = tx_mr->lkey };
+		/* Above 2 MiB only the zero-copy path carries a SEND, so it must start
+		 * frame aligned; above the port's max_msg_sz nothing carries it. */
+		struct ibv_sge sg = { .addr = (uintptr_t)tx + 1, .length = CHUNK+1, .lkey = tx_mr->lkey };
 		struct ibv_send_wr w = { .wr_id = 999, .sg_list = &sg, .num_sge = 1,
 			.opcode = IBV_WR_SEND, .send_flags = IBV_SEND_SIGNALED }, *bad = NULL;
 		struct ibv_wc wc;
-		require(ibv_post_send(qp, &w, &bad) == EINVAL && bad == &w, "oversized SEND rejection");
+		require(ibv_post_send(qp, &w, &bad) == EINVAL && bad == &w, "unaligned SEND above 2 MiB rejection");
+		sg.addr = (uintptr_t)tx; sg.length = port.max_msg_sz + 1; bad = NULL;
+		require(port.max_msg_sz >= CHUNK && ibv_post_send(qp, &w, &bad) == EINVAL && bad == &w,
+			"oversized SEND rejection");
 		sg.length = 1; sg.lkey = 0; bad = NULL;
 		require(ibv_post_send(qp, &w, &bad) == EACCES && bad == &w, "invalid lkey rejection");
 		sg.lkey = tx_mr->lkey; w.num_sge = 2; bad = NULL;
