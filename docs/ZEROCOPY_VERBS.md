@@ -1917,3 +1917,389 @@ Two gfx1151 pitfalls found on the way:
 - **The 40 KiB TP step's consume hand-off (10.8 µs).** That is the GPU reading
   host-coherent memory. The step could read device memory once a resident
   kernel can write DMA-BUF MRs visibly.
+
+## Round twenty (2026-10-19): gufo's TP2 on this stack (wire version 3)
+
+`gufo`'s two-host tensor parallelism (the `neuhaus/gufo` fork at `3eb33a5`,
+`src/models/qwen38_flash_next/kernels/rocm/verbs.cpp`) uses a deliberately
+small part of verbs:
+
+- one RC QP from PSN 0, with `retry_cnt` and `rnr_retry` of 7
+- a 16-entry CQ on a completion channel, and 16-deep queues
+- four receives posted with **no scatter entry**
+- two 144 MiB MRs of pinned host memory (`mmap` + `hipHostRegister`), each
+  three 48 MiB windows
+- every exchange one `IBV_WR_RDMA_WRITE_WITH_IMM` of a 64-byte header plus
+  the partial, from a window's start into the same window of the peer, with
+  the operation number as the immediate
+
+All figures are from 2026-10-19 on the lab pair (BIOS 3.06, default module
+settings), unless stated.
+
+### What changed (wire version 3)
+
+- **RDMA WRITE with immediate.** New opcodes `SN_WRITE_IMM` (staged) and
+  `SN_ZC_WRITE_IMM` (zero-copy descriptor), and the immediate at header bytes
+  100..103. Every other opcode must leave it zero. It places like a WRITE and
+  consumes the responder's next receive, completing it as
+  `IB_WC_RECV_RDMA_WITH_IMM` with `IB_WC_WITH_IMM`, the immediate and the
+  written length. With no receive posted it is RNR, like a SEND: staged at
+  the first fragment, zero-copy at the descriptor.
+- **Receives with no scatter entry**, in the kernel and in the provider.
+- **Queues of 16** (the `SN_CREDIT` bound is part of the wire, hence v3).
+- **Messages up to 64 MiB, zero-copy only.** Staged frames stay at 2 MiB, the
+  staging buffers' size, and the wire now enforces that per opcode. A READ
+  stays at 2 MiB, because its zero-copy form can fall back to staged. Above
+  2 MiB, `post_send` requires frame-aligned buffers and `post_recv` a
+  frame-aligned receive, so a refused SEND never needs a staged resend it
+  could not make. If the data plane is absent, the WR fails `LOC_LEN_ERR`
+  instead of overrunning anything.
+- **MRs up to 256 MiB, 512 MiB pinned in total** (8 and 32 before).
+- **`retry_cnt` and `rnr_retry` up to 7.** An `rnr_retry` of 7 is the IB
+  spec's unlimited; the 30-second progress watchdog still bounds it.
+- **Sequence 0 on zero-copy descriptors and READ probes.** gufo's SQ PSN is 0,
+  so its first zero-copy operation would have been rejected as malformed.
+
+Offline: 76 tests, 8 of them new. Each of eight source mutations is caught by
+an assertion: the RNR check, the immediate in the descriptor, sequence 0, the
+length guard, unlimited RNR, the immediate completion, and below, the path
+latch and READ's own threshold.
+The provider passes its pinned rdma-core v62 build check with the new receive
+rule.
+
+### The staged copy walked the scatterlist page by page
+
+A small exchange copies through `sn_mr_copy()`, which used `sg_pcopy_*()`.
+Those skip to the offset with `sg_miter_skip()`, one page per iteration however
+contiguous the memory is. Measured on the v2 build, a 10 KiB exchange at
+offsets into its MR:
+
+| Offset | 0 | 1 MiB | 2 MiB | 4 MiB | 6 MiB |
+|---|---|---|---|---|---|
+| p50 (µs) | 20.96 | 22.27 | 23.31 | 25.45 | 27.55 |
+
+That is ~1.1 µs per MiB, or ~50 and ~105 µs at gufo's second and third
+windows. A CPU MR's pinned pages are now mapped into the kernel at
+registration (`vmap`), and a staged copy is one `memcpy`: 21.02 against 21.00
+µs at offsets 0 and 6 MiB.
+
+### Tooling
+
+- `tools/verbs/strix-verbs-tp2.c` reproduces gufo's verbs setup and exchange
+  value for value, and checks every received byte, every immediate and every
+  `byte_len`. Options: `--len`, `--gap-us`, `--events` (always sleep on the
+  completion channel), `--offset` (unaligned keeps up to 2 MiB staged),
+  `--slow-us` (print each slow exchange, and which side's write was late).
+  `run-verbs-smoke.sh` runs it with `SMOKE_BIN=strix-verbs-tp2`.
+- `strix-verbs-smoke exchange` takes `--off` anywhere in its buffers.
+- `zc_burst_stalls` counts zero-copy bursts that made no progress for 10 ms:
+  sender ring full, receiver with nothing landing, or sender queued but not
+  drained. The `burst` snapshot in `stall_snap` freezes both data rings'
+  hardware state the first time each stall is seen.
+
+### Zero-copy in both directions at once: round twelve's stall, often
+
+Both hosts exchanging bursts at the same time, as gufo does, 0.3–0.6% of
+zero-copy bursts took 100–200 ms. The ring snapshots:
+
+- The receiver had the whole burst **except its final frame** (131,072 of
+  131,136 bytes), with that descriptor posted and not completed
+  (`hw_posted=14 hw_completed=13`).
+- The sender's data TX ring still held the frame. The ACK window's drain
+  deferral extended the deadline silently (it is now counted). Frame counts
+  matched across hosts exactly, so nothing was lost.
+
+That is round twelve's withheld final frame, which round nineteen's keepalive
+made rare for one-way READ. In this pattern the keepalive does not prevent it.
+The control ring has never shown it.
+
+### Staged beats zero-copy up to 1 MiB: `zc_threshold`
+
+With the CRC fix and the `vmap` copy, the staged path runs at the ring's
+ceiling (2 MiB each way in 1.7 ms, ~1.24 GB/s), so zero-copy's handshake
+(descriptor, READY, burst, ACK) costs more than the copy it saves. gufo's
+exchange with 200 µs gaps, the same boot, arms alternating (p50 / average /
+max, µs):
+
+| Exchange | Zero-copy above 64 KiB | Staged |
+|---|---|---|
+| 80 KiB | 162–167 / 1,774–3,256 / 198,264 | **76–84 / 77–84 / 138** |
+| 128 KiB | 176–178 / 1,627–1,740 / 196,398 | **127 / 127 / 210** |
+| 512 KiB | 572–573 / 1,190–2,006 / 194,478 | **450 / 450 / 491** |
+| 2 MiB | **1,645** / 2,555–2,689 / 198,545 | 1,694–1,695 / 1,694–1,695 / 1,772 |
+
+A one-way ping-pong favours zero-copy from 1 MiB (round trip, µs):
+
+| | 128 KiB | 512 KiB | 1 MiB | 2 MiB |
+|---|---|---|---|---|
+| Zero-copy | 332 | 1,129 | **1,914** | **3,475** |
+| Staged | **287** | **1,055** | 2,102 | 4,196 |
+
+Bulk at 2 MiB chunks, transfer-only MiB/s, three runs per arm: staged gives
+SEND 1,073–1,074 against 1,104, WRITE 1,063–1,065 against 1,082–1,093, and
+READ 647–652 against 870–888.
+
+So `zc_threshold` (0644, default 1 MiB) sends SENDs and WRITEs larger than it
+zero-copy, and smaller ones staged. Values above 2 MiB act as 2 MiB. Each
+operation latches its path when it starts. READ keeps the 64 KiB threshold:
+its staged form snapshots the whole source. With 1 MiB, everything TP decode
+sends stays staged, and 2 MiB bulk keeps its throughput. 65536 restores the
+old policy.
+
+### gufo's exchange on the defaults
+
+`strix-verbs-tp2`, 200 µs gaps, every byte checked on both hosts:
+
+| Exchange (header + partial) | p50 | p99 | max |
+|---|---|---|---|
+| 10 KiB (one token, fp32) | 21.2 µs | 23.2 µs | 42 µs |
+| 40 KiB | 48.5 µs | 52.9 µs | 64 µs |
+| 80 KiB (MTP verify, 8 tokens) | 85.5 µs | 92.0 µs | 95 µs |
+| 160 KiB | 155 µs | 165 µs | 180 µs |
+| 512 KiB | 450 µs | 470 µs | 474 µs |
+| 20 MiB (prefill, 2,048 tokens) | 15.6 ms | | 21.8 ms |
+| 48 MiB (the window) | 39.5 ms | | 47.8 ms |
+
+Sleeping on the completion channel for every exchange (`--events`) costs 3–7 µs
+at 10 KiB against spinning (22.6 and 26.7 µs on two boots, against 19.7
+back-to-back); gufo sleeps only after spinning for 5 ms. gufo's own FDR
+InfiniBand figure for the same one-row exchange is 24 µs.
+
+### gufo TP2 end to end
+
+Qwen3.8 Flash-Next Q4 with MTP, greedy, `--context 65536 --sessions 2`, rank 0
+on max and rank 1 on max2 over `strix_nhi0`. The fork is built natively
+against TheRock HIP 7.13 (`-DCMAKE_EXE_LINKER_FLAGS=-no-pie`: Fedora's GCC
+objects are not PIE). Both ranks logged `rdma_ready rdma_device=strix_nhi0`.
+Against the same binary on one host:
+
+| | One host | TP2 over strix-rdma |
+|---|---|---|
+| Decode, 256 tokens | 44.0–44.1 tok/s | **54.5–54.8 tok/s (+24%)** |
+| 2 concurrent decodes, aggregate | 59.3–62.7 tok/s | **70.8–75.3 tok/s (+20%)** |
+| Prefill, 15.4k-token prompt | 1,718–1,722 tok/s | 996–1,003 tok/s (−42%) |
+
+- The text is identical for 735 characters, then words one clause differently,
+  and the prefill answer is identical and correct. That is the near-tie
+  divergence gufo documents for TP2 (reduction order). TP2's output was
+  identical across runs.
+- 47.9 GB were placed each way, with no `bad_frames`, retries, probes or QP
+  errors. `zc_burst_stalls` was 7 per host in 2,880 zero-copy bursts. Under
+  the 64 KiB threshold it was 20 in 3,648, and decode was 52.3–53.1 tok/s.
+- **Prefill is bandwidth-bound.** A 512-token chunk exchanges 5 MiB, ~4 ms
+  at ~1.3 GB/s each way, so ~0.38 s per chunk across ~96 exchanges, plus the
+  halved compute: ~970 tok/s, as measured.
+- **gufo needs one change.** For an Ethernet link layer it requires a RoCE v2
+  GID, even when `--tp-gid-index` names one. Our GID is honestly IB-typed: we
+  do not speak RoCE v2. Patched for the test, an explicit index accepts any
+  type but RoCE v1 (4 lines in `SelectGid`,
+  `tools/gufo/0001-tp2-accept-an-explicit-non-RoCE-v2-GID.patch`).
+
+### No latency regression
+
+Consecutive boots, the same tool binary, three runs each (p50 µs):
+
+| | Round-nineteen build | Wire-v3 build |
+|---|---|---|
+| ping 256 B | 11.71–11.88 | 11.65–11.81 |
+| ping 256 B, 200 µs gaps | 12.17–12.93 | 12.15–12.53 |
+| exchange 10 KiB, 200 µs gaps | 18.93–21.62 | 18.46–21.01 |
+
+An earlier v3 boot measured ping at 13.3 µs. That was the boot.
+
+All gates passed on the final build, byte-for-byte, with no `bad_frames`, QP
+errors or kernel warnings:
+
+- `write 200` (1,089 MiB/s), `read 500` (884), and the SEND smoke, ×2
+- staged 3,000 B at offset 64, SEND (213) and READ (111)
+- SEND into receive buffers at +16, CPU and GPU, with 800 refusals each
+- bulk at 2 MiB, transfer-only MiB/s:
+
+| SEND 2000 ×5 | WRITE 2000 ×3 | READ 2000 ×3 | GPU WRITE / SEND / READ |
+|---|---|---|---|
+| 1,099.9–1,102.7 | 1,092.7–1,094.8 | 849.6–868.0 (2–5 fallbacks) | 1,307 / 1,320 / 879 |
+
+The SEND smoke's oversized-SEND check now tests v3's two rules: above
+`max_msg_sz`, and unaligned above 2 MiB.
+
+### Open
+
+- **The withheld final frame**, now that it is frequent: about 6% of a gufo
+  prefill in round twenty's first run. A software credit scheme on the data
+  ring (TODO) is the known way around hardware E2E.
+- **Prefill bandwidth.** Both NHI ring pairs, or a second cable, would be
+  needed to approach one host's prefill.
+- **gufo's GID check.** Either gufo accepts an explicit non-RoCE GID, or this
+  port stops reporting an Ethernet link layer.
+
+## Round twenty-one (2026-10-19): bulk on both ring pairs
+
+Round eighteen found the ceiling is per NHI DMA ring, about 10 Gbit/s per
+direction. The NHI has exactly two usable ring pairs, and verbs had one for
+control frames and one for zero-copy bursts. Round twenty made the framed
+(control-ring) path run at the ring's ceiling, with the CRC fix and the `vmap`
+copy. So a large message can now use both rings at once.
+
+### Design: striping
+
+The control ring can only carry framed data: its receive buffers are driver
+slots, not MR pages. So a striped operation is split in two:
+
+- **Split point.** A zero-copy SEND, WRITE or WRITE with immediate gets a
+  frame-aligned split point P (`stripe_percent` of it, counted from the end).
+  The descriptor carries P in its `offset` field, which zero-copy descriptors
+  left unused. Still wire version 3.
+- **Two parts in flight at once.** After the receiver's READY, bytes [0, P)
+  burst header-less on the data ring as before. Bytes [P, total) go as
+  `SN_STRIPE` frames on the control ring, read straight from the MR's kernel
+  mapping (CPU memory or a GPU DMA-BUF's CPU mapping) and placed straight into
+  the target at their offsets, so no staging buffer limits their size.
+- **One completion.** The receiver completes, commits and ACKs only when both
+  parts have arrived, whichever finishes last.
+- **Strict ordering.** The control ring is lossless and in order, and a sender
+  frames each operation once, after READY. A stripe that is not the next
+  expected fragment of the active operation fails the QP. A message is never
+  completed with a hole in it.
+- **Bounded control latency.** `stripe_inflight` (default 16) bounds stripe
+  frames queued on the control TX ring, so ACKs and READYs wait behind at most
+  ~50 µs of data.
+- **Not striped:** READs, which their staged fallback bounds. Messages at or
+  below `zc_threshold`, 1 MiB by default, which go staged.
+
+Offline: 81 tests, 5 of them new. Each of six mutations is caught: completion
+not waiting for the framed part, no in-order check, the descriptor not carrying
+the split, the completion length being the burst part, stripes before READY,
+and the duplicate-descriptor rule below.
+
+**A bug the mutations found.** The sender's ACK probe is a descriptor
+retransmit after 67 ms. If one reached a receiver whose burst had landed while
+its framed part was still arriving, the old duplicate rule treated "not
+expecting a burst" as a violation and failed the QP. It is now a counted
+duplicate, and the ACK follows the stripes.
+
+### Measurements
+
+The same boot, with `stripe_percent` switched at runtime. gufo's exchange both
+ways at once (`strix-verbs-tp2`, 200 µs gaps), GB/s each way at p50:
+
+| Share framed | 0% | 30% | 40% | **50%** | 55% | 60% | 65% |
+|---|---|---|---|---|---|---|---|
+| 5 MiB | 1.20 | 1.65 | 1.93 | **2.31–2.49** | 2.28 | 2.09 | 1.93 |
+| 20 MiB | 1.35 | 1.84 | 2.16 | **2.44–2.49** | 2.27 | 2.06 | 1.92 |
+| 48 MiB | 1.27 | 1.74 | 2.01 | **2.33** | | | |
+
+One-way bulk, window 4 × 2 MiB, transfer-only MiB/s, two runs per arm:
+
+| Share framed | 0% | 30% | 40% | **50%** | 55% | 60% | 65% |
+|---|---|---|---|---|---|---|---|
+| SEND 2000 | 1,094–1,104 | 1,537–1,539 | 1,712 | **1,926–1,942** | 1,927–1,929 | 1,774–1,776 | 1,646–1,650 |
+| WRITE 2000 | 1,092 | 1,458–1,481 | 1,659–1,678 | **1,872–1,908** | 1,894–1,895 | 1,616–1,714 | 1,448–1,475 |
+| GPU WRITE 2000 | 1,307–1,311 | | | 1,646–1,789 | | | |
+| GPU SEND 2000 | 1,306–1,308 | | | 1,904–1,963 | | | |
+
+- **50% balances the two rings**, each near its ~1.2 GB/s ceiling, matching
+  round eighteen's two-ring maximum of 2.38–2.42 GB/s one way. The two
+  directions barely interfere, so the exchange gets that much each way. It is
+  the default.
+- **GPU memory stripes too:** the CPU reads a DMA-BUF's mapping fast enough on
+  this APU.
+
+**Staged against striped zero-copy below 1 MiB** (gufo's exchange, p50 /
+average, µs):
+
+| | 128 KiB | 256 KiB | 512 KiB | 768 KiB |
+|---|---|---|---|---|
+| Staged | **127 / 127** | 230–233 / **232–234** | 450–451 / **451** | 640 / **647** |
+| Striped zero-copy | 165 / 2,924–3,875 | **175** / 2,966 | **305–306** / 322–489 | **439–440** / 1,400–1,872 |
+
+From 256 KiB, striping wins at the median, by up to a third. But the
+withheld-frame stall strikes per burst: at 128–256 KiB about 1.5–2% of
+exchanges took ~190 ms. So `zc_threshold` stays at 1 MiB, and decode-sized TP
+traffic stays stall-free.
+
+### On the defaults
+
+All gates passed on the default build byte-for-byte, with 82,418 striped
+operations per host, no `bad_frames`, QP errors or kernel warnings:
+
+- `write 200` (2,141 MiB/s) and `read 500` (852)
+- the SEND smoke ×2
+- staged 3,000 B at offset 64: SEND 212, READ 105
+- SEND into receive buffers at +16, CPU and GPU, with 800 refusals each
+
+| SEND 2000 ×5 | WRITE 2000 ×3 | READ 2000 ×3 (not striped) | GPU WRITE / SEND / READ |
+|---|---|---|---|
+| 1,857–1,935 | 1,900–1,905 | 880.6–888.1 | 1,822 / 1,878 / 882 |
+
+Small messages are unchanged, since they never stripe: the 10 KiB exchange
+takes 19.4 µs back-to-back and 21.1 µs after 200 µs gaps.
+
+gufo's exchange on the defaults (p50, every byte checked):
+
+| | 10 KiB | 80 KiB | 512 KiB | 2 MiB | 5 MiB | 20 MiB | 48 MiB |
+|---|---|---|---|---|---|---|---|
+| Before (round twenty) | 21.2 µs | 85.5 µs | 450 µs | 1.65 ms | 4.38 ms | 15.5 ms | 39.5 ms |
+| Striped | 21.1 µs | 85.3 µs | 450 µs | **0.92 ms** | **2.14 ms** | **8.5 ms** | **21.7 ms** |
+
+### gufo TP2
+
+Same model, settings and binary as round twenty:
+
+| | One host | TP2, one ring pair | **TP2, both ring pairs** |
+|---|---|---|---|
+| Prefill, 15.4k tokens | 1,718–1,722 tok/s | 996–1,003 | **1,649–1,697** |
+| Decode, 256 tokens | 44.0–44.1 | 54.5–54.8 | **54.7–54.8** |
+| 2 concurrent decodes | 59.3–62.7 | 70.8–75.3 | 68.0–74.3 |
+
+- **Prefill rose 66%** and is now within 1–4% of one host. Decode is
+  unchanged, because it never stripes.
+- The output is identical to the unstriped TP2 run.
+- All 2,880 prefill bursts striped, with 22.8 GB framed each way.
+  `zc_burst_stalls` was 3 per host, against 7, with no retries, probes or
+  errors.
+
+### Open
+
+- **The withheld final frame** is what keeps zero-copy, and so striping, off
+  256 KiB–1 MiB exchanges, worth up to a third there.
+- **Prefill past one host** needs more than two rings: a second cable, or
+  fewer bytes per exchange (bf16 partials are gufo's choice).
+
+### Against Donnerkeule (2026-10-19)
+
+Donnerkeule's figures are its own (`neuhaus/donnerkeule` `6a403dc`,
+`docs/IMPROVEMENTS.md`, `bench/results/strix-2p-noiommu-2x40g`), and the gufo
+fork's (`TP2.md`). They come from **two cables** (both USB4 controllers, four
+DMA rings) with `amd_iommu=off`. Ours are from one cable (one controller, two
+rings) with the IOMMU on. perftest 25.04 runs with default flags plus `-x 0`
+(and `-I 0` except READ), after three fixes made on 2026-10-23: any RTR hop
+limit, optional MR access bits ignored, and a QP in RTR responding. Our figures
+are typical (perftest's `t_typical`) over three boots.
+
+| | strix-rdma, 1 cable | Donnerkeule, 2 cables |
+|---|---|---|
+| `ib_write_lat` 64 B | **5.52–7.33 µs** | 7.41 µs (8.5 with its kernel patches) |
+| `ib_write_lat` 16 KiB | **20.4–22.5 µs** | 28 µs |
+| `ib_send_lat` 64 B | **6.32–6.35 µs** | 8.34 µs |
+| `ib_read_lat` 64 B | **10.72–10.82 µs** | 15.37 µs |
+| `ib_write_bw` 4 MiB, one way | 2,099–2,230 MB/s (16.8–17.8 Gbit/s) | 44 Gbit/s (1 MiB) |
+| `ib_write_bw` 4 MiB, both ways, combined | 36.4–38.4 Gbit/s | 85 Gbit/s (~42.5 per cable) |
+| `ib_read_bw` 2 MiB, one way | 900 MB/s | |
+
+gufo TP2, Qwen3.8 Flash-Next Q4, a ~26k-token prompt (theirs 25.8k) and 128
+tokens, greedy, the fork at `3eb33a5`:
+
+| | Prefill (tok/s) | Decode, no MTP (tok/s) | Decode with MTP (tok/s) |
+|---|---|---|---|
+| One host, same binary | 1,734–1,745 | 28.5–28.6 | 41.1–47.8 |
+| **TP2 over strix-rdma** | 1,733–1,774 | **37.9–38.0** | **60.3–67.3** |
+| TP2 over Donnerkeule (published) | **1,824** | 32.6 | |
+| TP2 over FDR InfiniBand (published) | 1,892 | 34.5 | |
+
+- **Decode is latency-bound, and already ahead:** 17% above Donnerkeule's
+  published figure and 10% above FDR InfiniBand, on half the cables.
+- **Prefill is bandwidth-bound and 3–5% behind,** with half the rings. Per
+  cable, we are at ~87% of their bidirectional bandwidth (IOMMU on here, off
+  there).
+- **Different host pairs, prompt lengths and setups.** Donnerkeule's decode
+  figure may also predate its interrupt-throttling fix.

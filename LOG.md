@@ -1,6 +1,92 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-10-23 — perftest runs in full
+- **`ib_{write,send,read}_{lat,bw}` all pass** with default flags plus `-x 0`.
+  Latency at 64 B: write 5.5–6.9 µs, send 6.3, read 10.7 (Donnerkeule 7.41 /
+  8.34 / 15.37). `ib_write_bw` 4 MiB: 2,230 MB/s one way, 4,794 combined both
+  ways.
+- **Optional MR access bits ignored:** perftest's relaxed ordering made
+  `ib_send_lat` and every bandwidth test fail to register. The `ENOSPC`
+  strace showed was a red herring.
+- **A QP in RTR pairs and responds.** One-way bandwidth tests leave the
+  passive QP in RTR. Pairing checks only the PSNs that are known (BIND carries
+  `SN_BIND_RTR`; still wire v3).
+- **A bug the first hardware run found:** a responder in RTR timed its own
+  recovery with unset RTS attributes (timeout 0, retries 0), failed at once and
+  cancelled its READ burst. It now uses timeout 14 and 7 retries until RTS.
+  The offline test missed it because the harness set those attributes for
+  every state; it now uses the zeros a real RTR QP has, and lands the reply
+  slowly.
+- 82 offline tests; gates pass.
+
+## 2026-10-19 — against Donnerkeule: decode ahead, prefill 3–5% behind on half the cables
+- **Same-workload gufo TP2** (Q4, ~26k-token prompt, tg128, greedy):
+  - decode without MTP 37.9–38.0 tok/s, against Donnerkeule's published 32.6
+    and FDR InfiniBand's 34.5
+  - prefill 1,733–1,774 tok/s, against 1,824 (theirs is two cables, four
+    rings, IOMMU off)
+- **perftest on this stack:**
+  - `ib_write_lat` 64 B 6.30–7.33 µs (theirs 7.41) and 16 KiB 22.5 µs
+    (theirs 28)
+  - bidirectional `ib_write_bw` 4 MiB: 36.8 Gbit/s on one cable (theirs 85 on
+    two)
+- **Fixes and gaps found:** RTR now accepts any hop limit (perftest sends 255).
+  Two gaps remain for one-way `ib_write_bw`: the relaxed-ordering access bit,
+  and a responder that stays in RTR (TODO).
+
+## 2026-10-19 — bulk on both ring pairs: TP2 prefill +66%, one-way bulk ~1.9 GB/s
+- **Striping:** a zero-copy SEND/WRITE above `zc_threshold` sends half its
+  bytes framed (`SN_STRIPE`) on the control ring while the other half bursts
+  on the data ring. The split point rides in the descriptor's `offset`; the
+  receiver completes when both parts land. `stripe_percent` (default 50) and
+  `stripe_inflight` (16) are runtime parameters. Offline 81 tests (5 new), 6
+  mutations caught. The mutations also found a bug: an ACK probe during the
+  framed part would have failed the QP.
+- **Measured on one boot** (share framed 0–65%), 50% best:
+  - exchanges both ways: 2.31–2.49 GB/s each way (was 1.20–1.35)
+  - SEND 2000: 1,857–1,942 MiB/s (was ~1,100)
+  - WRITE: ~1,900; GPU SEND/WRITE: 1,878/1,822; `write 200`: 2,141
+  - small messages unchanged (10 KiB exchange 21.1 µs)
+
+  All gates pass.
+- **gufo TP2 prefill: 1,649–1,697 tok/s** (was ~1,000; one host 1,718–1,722).
+  Decode unchanged at 54.7 tok/s; output identical.
+- **The withheld-frame stall** still keeps zero-copy off 256 KiB–1 MiB: there
+  striping wins the median by up to a third, but 1.5–2% of bursts stall
+  ~190 ms.
+
+## 2026-10-19 — gufo TP2 runs on strix-rdma (wire version 3): decode +24%
+- **Wire version 3:** RDMA WRITE with immediate (`SN_WRITE_IMM`,
+  `SN_ZC_WRITE_IMM`, imm at header bytes 100..103), receives with no scatter
+  entry (kernel and provider), queues of 16, 256 MiB MRs (512 MiB pinned),
+  zero-copy messages to 64 MiB with staged frames held to 2 MiB, retry counts
+  of 7 (`rnr_retry` 7 unlimited), and sequence 0 on zero-copy descriptors.
+  Offline: 76 tests (8 new), 8 mutations caught; provider v62 check passes.
+- **Staged copies were O(offset):** `sg_pcopy` skipped page by page, ~1.1 µs
+  per MiB, ~105 µs at gufo's third window. CPU MRs are `vmap`ped at
+  registration; the copy is now flat (21.0 µs at offset 0 and 6 MiB).
+- **`strix-verbs-tp2`:** gufo's exchange value for value, every byte checked.
+  10 KiB: 21.2 µs p50. 80 KiB: 85.5. 20 MiB: 15.6 ms.
+- **Bidirectional zero-copy stalls:** 0.3–0.6% of bursts held 100–200 ms with
+  the final frame unsent (round twelve's withheld frame). The new
+  `zc_burst_stalls` and the `burst` snapshot show it.
+- **`zc_threshold` (default 1 MiB):** exchanging both ways, staged beat
+  zero-copy at every size to 1 MiB (80 KiB: 76–84 against 162–167 µs p50,
+  without the stalls). Above that, and for one-way bulk, zero-copy stays;
+  READ keeps 64 KiB. 2 MiB bulk is unchanged.
+- **gufo TP2, Qwen3.8 Flash-Next Q4 + MTP** (fork `3eb33a5`, native build),
+  against the same binary on one host:
+  - decode 54.5–54.8 against 44.0–44.1 tok/s
+  - 2 concurrent decodes 70.8–75.3 against 59.3–62.7 tok/s
+  - prefill 996–1,003 against 1,718–1,722 tok/s, bandwidth-bound at 5 MiB per
+    exchange
+
+  gufo needed a 4-line GID-type patch (our GID is IB-typed on an Ethernet
+  port).
+- **No latency regression**, A/B on consecutive boots: ping 11.65–11.81
+  against 11.71–11.88 µs. All gates pass; SEND 2000 ×5 1,099.9–1,102.7 MiB/s.
+
 ## 2026-10-17 — low latency by default; end-to-end TP step from GPU memory ~23 µs
 - **End-to-end TP step** (`exchange --tp persist|sync`): a kernel produces, the
   CPU sends over verbs, a kernel on the peer consumes and checks every word.

@@ -37,48 +37,61 @@ continue. Evidence and background live in the linked docs.
   `tools/scripts/strix-verbs-latency-profile.sh` (pinned FIFO poller) is
   optional, for the scheduler's outliers. `docs/ZEROCOPY_VERBS.md`, round
   nineteen.
-- [ ] **Run `gufo` TP2 on this stack? (wire version 3)** `gufo`'s TP2 uses a
-  deliberately small subset of verbs:
-  - one RC QP
-  - `IBV_WR_RDMA_WRITE_WITH_IMM` as its only opcode
-  - two `ibv_reg_mr` windows of pinned host memory (`mmap` + `hipHostRegister`)
-  - a completion channel
-  - GPU kernels that signal and wait on coherent host flags
+- [x] **`gufo` TP2 on this stack (wire version 3, 2026-10-19).** RDMA WRITE
+  with immediate, scatter-less receives, queues of 16, 256 MiB MRs, zero-copy
+  messages to 64 MiB, retry counts of 7 and PSN 0. Qwen3.8 Flash-Next Q4 + MTP
+  against the same binary on one host:
+  - decode 54.5 against 44.0 tok/s (+24%)
+  - prefill 1,000 against 1,720 tok/s (−42%), because it is bandwidth-bound
 
-  That is the design measured here at ~23 µs per 10 KiB step. Its decode is
-  bound by exchange latency: Donnerkeule publishes 8.5 µs (64 B) and 28 µs
-  (16 KiB) one-way. Missing here:
-  - **RDMA WRITE with immediate:** consume a posted receive and complete it as
-    `RECV_RDMA_WITH_IMM`, staged and zero-copy
-  - **queue depth 16** (4 today, and part of the v2 wire validation)
-  - **MRs of 144 MiB** (8 MiB cap)
-  - **messages up to the window size**, 48 MiB in prefill (2 MiB cap)
-  - **`retry_cnt`/`rnr_retry` of 7** at RTS (≤ 6 accepted)
+  `docs/ZEROCOPY_VERBS.md`, round twenty.
+- [x] **perftest (2026-10-23).** Every `ib_{write,send,read}_{lat,bw}` runs
+  with default flags plus `-x 0` (and `-I 0` except READ). Three fixes:
+  - an RTR hop limit of any value
+  - optional MR access bits (relaxed ordering) ignored, as the verbs API
+    allows
+  - a QP in RTR pairs and responds, with the responder's own recovery timed by
+    a 67 ms timeout and 7 retries until RTS sets its own
 
-  It would run with `--tp-gid-index 0`, since our GID is not RoCE v2. The
-  wire changes need a version bump to 3.
+  Round twenty-one's comparison table.
+- [ ] **gufo's RoCE v2 GID check.** For an Ethernet link layer gufo requires a
+  RoCE v2 GID even when `--tp-gid-index` names one; ours is IB-typed, so it
+  ran with a 4-line patch to `SelectGid`
+  (`tools/gufo/0001-tp2-accept-an-explicit-non-RoCE-v2-GID.patch`). The
+  options:
+  - (a) Upstream that patch: an explicit index accepts any type but RoCE v1.
+  - (b) Report an InfiniBand link layer instead, which also changes gufo's
+    hop limit (1, which we would have to accept) and every consumer's view.
+  - (c) Claim RoCE v2, which would make the core resolve a MAC through a
+    netdev for every QP, as Donnerkeule does. A large change for a false
+    claim.
+- [x] **gufo TP2 prefill bandwidth (2026-10-19).** Striping across both ring
+  pairs raised TP2 prefill from ~1,000 to 1,649–1,697 tok/s, within 1–4% of
+  one host (1,718–1,722). Beating one host needs more than two rings: a second
+  cable, or fewer bytes per exchange. Round twenty-one.
 - [ ] **TP integration choice: resident kernel or launch-and-sync.** A
   resident kernel with host-coherent buffers gives a 10 KiB TP step of
   ~23 µs; launch-and-sync gives ~35 µs with heavier tails. A resident kernel
   cannot share DMA-BUF MRs with the NIC. That is the application's design
   decision.
 
-- [ ] **Bulk data on both NHI ring pairs.** The Strix Halo NHI has two usable
-  DMA ring pairs, and one ring tops out near 10 Gbit/s per direction. Two rings
-  in parallel carried ~19 Gbit/s (`docs/ZEROCOPY_VERBS.md`, round eighteen).
-  Verbs uses one pair for control and one for data. Carrying zero-copy bursts
-  on both could raise bulk throughput by up to about 1.7×. The costs:
-  - control frames queue behind data bursts, which hurts small-operation
-    latency (256 B RTT is about 36 µs today)
-  - transfers have to be put back in order across rings, because the landing
-    order and the recovery design assume one data ring
-  - two E2E data rings (round twelve)
+- [x] **Bulk data on both NHI ring pairs (striping, 2026-10-19).** A
+  zero-copy SEND/WRITE above `zc_threshold` bursts half on the data ring and
+  sends half framed on the control ring at once (`stripe_percent`, default 50).
+  Results:
+  - exchanges both ways at once: 2.31–2.49 GB/s each way, against 1.20–1.35
+  - one-way SEND: ~1.93 GB/s, against 1.10
+  - small messages unchanged
 
-  Not yet measured: two rings each way at once.
+  `stripe_inflight` bounds how long control frames wait. Round twenty-one.
 
 - [ ] **E2E flow control on AMD.** Natural zero-copy timeouts are the NHI
   holding a burst's last frame for more than 67 ms while the peer has a buffer
-  posted for it. That points to a withheld E2E credit, consistent with upstream
+  posted for it. With bursts in both directions at once, as gufo's TP2 sends
+  them, 0.3–0.6% of bursts stall 100–200 ms (round twenty), and at 128–256 KiB
+  about 1.5–2%. `zc_threshold` keeps messages up to 1 MiB off the data ring;
+  larger ones still stall. Fixing it would let striping serve 256 KiB–1 MiB
+  exchanges, up to a third faster at the median (round twenty-one). That points to a withheld E2E credit, consistent with upstream
   reports of E2E credit-return trouble on this class of hardware
   (`docs/ZEROCOPY_VERBS.md`, round twelve). Recovery handles it today, at under
   1% of throughput. Options:
