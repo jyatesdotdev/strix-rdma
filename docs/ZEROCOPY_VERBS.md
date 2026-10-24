@@ -2303,3 +2303,112 @@ tokens, greedy, the fork at `3eb33a5`:
   there).
 - **Different host pairs, prompt lengths and setups.** Donnerkeule's decode
   figure may also predate its interrupt-throttling fix.
+
+## Round twenty-two (2026-10-24): bounded data-ring batching, not rail grouping
+
+**Scope:** the data TX and RX posting paths use the existing core batch API
+(series patch 0016), with at most 16 frames per IRQ-disabled lock/doorbell
+section. DMA lookup, synchronization and slot preparation stay outside that
+section. Only a committed batch advances the ownership heads and byte cursors;
+a later failure retains its committed prefix. Control-ring submission,
+framing, MR registration and wire version 3 are unchanged.
+
+This is a prerequisite for servicing more rings efficiently, **not** a
+second-cable aggregation feature. Each device/QP still uses one cable. The
+proposed rail-group design and adversarial findings are in `RAIL_GROUP.md`;
+no four-ring single-QP throughput or gufo improvement is claimed here.
+
+### Verification and experiment controls
+
+- 88 offline checks pass, including six new tests extracting the production
+  data-posting functions. New tests pass ASan/UBSan. Nine compiled mutations
+  fail assertions; compilation failures were not counted as catches.
+- Two code reviewers found no production batching defect. A test completion
+  helper was repaired and repeated partial refill, unsigned rollover, larger
+  DMA extent and CPU-sync assertions added. These are adapter/accounting
+  tests, not real kernel lockdep/KASAN lifetime proof.
+- Modules built on both lab hosts against kernel `7.2.8-100.fc43.x86_64`.
+  Every change of module used a reboot, not a live verbs reload. Loaded ELF
+  build IDs, changed boot IDs, original module parameters and unchanged kernel
+  command lines were checked. **IOMMU stayed unchanged.**
+- Initial quiet default-path A/B suites pass SEND smoke and `write 200` on
+  both cables, CPU READ, GPU SEND/WRITE/READ and all six perftest tools. Forced
+  READ fallback, lost/late READY and ACK loss pass on batching, with increased
+  injection counters on both hosts, faults cleared, and subsequent SEND smoke
+  and WRITE passing.
+- **The initial B CPU profile is discarded:** reboot reordered the devices,
+  but the profiler followed the old service while traffic used `strix_nhi0`.
+  It sampled an idle controller. No CPU-saving claim uses that result.
+- The controlled A2/B2 arms below each use a fresh boot and physical service
+  `1-2.0` on both hosts, resolving device names per host. The selected poller
+  stays SCHED_OTHER/CFS on CPU2; applications use CPU6; no FIFO/IRQ tuning.
+  Both services were stopped for measurement. Every timed exchange checks
+  payload bytes; no new kernel log entries appeared during either arm.
+
+### Controlled one-cable results
+
+Bulk is the smoke tool's transfer-only **per-direction** rate with simultaneous
+traffic both ways (not one-way link bandwidth). Pattern generation and checking
+are outside that timed interval. Each arm has five SEND 2000 and five WRITE
+2000 runs, using four 2 MiB slots:
+
+| | Baseline A2 | Batching B2 |
+|---|---|---|
+| SEND, n=5 range (mean), MiB/s/direction | 1,886–1,985 (1,927) | 1,937–1,942 (1,940) |
+| WRITE, n=5 range (mean), MiB/s/direction | 1,726–1,986 (1,884) | 1,898–1,907 (1,905) |
+| 256 B ping RTT, p50 / p99, no gap | 12.29 / 14.02 µs | 12.40 / 13.87 µs |
+| 10 KiB WRITE_IMM exchange, p50 / p99, 200 µs gap | 20.76 / 22.85 µs | 20.13 / 22.40 µs |
+
+The small throughput differences overlap the baseline spread; **no material
+bulk-bandwidth improvement is established**. The default-path checks and the
+controlled small-operation measurements do not indicate a steady-state latency
+regression. Isolated scheduler outliers still occur (1 ms-gap ping maxima
+5.17 ms in A2 and 1.24 ms in B2), so the percentile comparison is not a promise
+of bounded latency.
+
+`strix-verbs-tp2`, 200 µs compute gaps, both directions simultaneously. The
+5 MiB run has 5,000 exchanges (4,900 reported after warmup); 20 MiB has 800:
+
+| | A2 mean / p50 / p99 / max | B2 mean / p50 / p99 / max |
+|---|---|---|
+| 5 MiB | 2.233 / 2.180 / 2.262 / 165.547 ms | 2.120 / 2.066 / 2.308 / 7.885 ms |
+| 20 MiB | 8.722 / 8.467 / 9.177 / 131.350 ms | 8.672 / 8.525 / 9.260 / 12.905 ms |
+
+B2 recorded no burst stalls during its whole arm, versus 11 per host in A2.
+**This does not prove the withheld-frame stall fixed:** the initial batching
+B run itself recorded a 111 ms maximum at 5 MiB. The earlier E2E limitation
+remains; medians alone are not the acceptance gate.
+
+### Active-poller profiling
+
+Separate 20 MiB exchange runs were profiled. Each six-second perf-stat window
+placed about 10.4 GB per host and recorded over 2.66 million TX and RX frames
+apiece. The selected device, service and thread were recorded, so the idle
+controller mistake above cannot explain these samples. One window per host
+per arm, at automatic CPU frequency:
+
+| Metric | max A2 → B2 | max2 A2 → B2 |
+|---|---|---|
+| Cycles per TX+RX frame event | 3,994 → 3,416 | 3,716 → 3,450 |
+| Instructions per frame event | 1,378 → 1,562 | 1,466 → 1,556 |
+| Poller CPU ms/GiB placed, **including spinning** | 616 → 619 | 616 → 619 |
+| `ring_write_descriptors` cycle-sample share | 10.11% → 2.59% | 8.49% → 2.31% |
+| `delay_halt_mwaitx` cycle-sample share | 17.58% → 27.46% | 22.50% → 27.15% |
+
+The batches reduce descriptor/doorbell work in the profile. Cycles/frame fell
+7–14% in these windows, **but instructions/frame increased**, automatic
+frequency was not locked, and the busy-spinning poller still accounts for
+roughly a full core. This is not a measured 7–14% reduction in application CPU
+use, nor proof that one poller can sustain four rings. Timestamp and completion
+bookkeeping remain substantial costs. The single-poller feasibility gate in
+`RAIL_GROUP.md` remains open.
+
+Both standalone gufo servers were restored and pass ready/model APIs with zero
+restarts; poller scheduling is back to defaults, both verbs links are ACTIVE,
+and accel0 is enumerated on both machines. NPU inference was not benchmarked.
+
+Raw logs, text profiles, review reports and local orchestration scripts are
+retained outside the repository under
+`~/.cache/strix-rdma-lab/rail-batch-a1847691ba7b/` on the Mac; per-host raw perf
+data and build/rollback artifacts are in
+`~/.cache/strix-rdma/rail-batch-a1847691ba7b/`. No results tree is committed.

@@ -172,6 +172,12 @@ documents the scheduling and zero-copy work that made it competitive;
 `NATIVE_VERBS.md` documents the full contract and the remaining acceptance
 gates.
 
+Two-cable single-QP aggregation is staged in `RAIL_GROUP.md`. Only its bounded
+data-ring batching prerequisite is implemented and hardware-validated (round
+twenty-two); the devices still operate independently. Explicit host-instance
+discovery, DMA quiescence before completion publication and executable lifecycle
+models remain gates, not assumed properties of the proposal.
+
 ### GPU integration
 
 The driver-owned proof is complete: a consumer registers the fixed mmap with

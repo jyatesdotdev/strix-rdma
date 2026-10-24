@@ -69,6 +69,14 @@ continue. Evidence and background live in the linked docs.
   pairs raised TP2 prefill from ~1,000 to 1,649–1,697 tok/s, within 1–4% of
   one host (1,718–1,722). Beating one host needs more than two rings: a second
   cable, or fewer bytes per exchange. Round twenty-one.
+- [ ] **Aggregate two cables behind one verbs QP.** Both cables work as
+  independent devices; grouping is not implemented. `docs/RAIL_GROUP.md`
+  records the adversarial findings and staged gates. Bounded data-ring
+  batching is validated (round twenty-two), but one-poller/four-ring capacity
+  is not proven. Next prerequisites: explicit host-instance identity (router
+  UUIDs differ per controller and current GIDs collide), completion-safe DMA
+  quiescence and executable session/lifetime models. Automatic promotion and
+  failover are deferred.
 - [ ] **TP integration choice: resident kernel or launch-and-sync.** A
   resident kernel with host-coherent buffers gives a 10 KiB TP step of
   ~23 µs; launch-and-sync gives ~35 µs with heavier tails. A resident kernel

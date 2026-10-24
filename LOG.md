@@ -1,6 +1,88 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-10-24 — rail-group design challenged; data-ring batching prerequisite
+- Committed the tested wire-v3 work in four commits through `4b61382`; not
+  pushed. Two cables still appear as independent verbs devices.
+- Three independent static design reviews rejected the first rail-group
+  proposal: split session-link election, a REPLAN/READY race, secondary-ring
+  restart without peer credit recovery, and unsafe lifecycle/DMA ownership
+  contracts. The Codex cross-model lane failed authentication and supplied no
+  review. `docs/RAIL_GROUP.md` records the findings and revised scope: no
+  automatic promotion/rotation/rejoin initially, explicit quiescence and
+  incarnation ownership, and an early one-poller feasibility gate. Follow-up
+  reviews accept those original repairs at contract level, not as proofs.
+  Additional fixes specify bounded initial RX windows, STAGED/REPLAN
+  transitions and DMA quiescence before CQE publication. Grouping remains gated
+  on executable models and complete wire/lifetime contracts.
+- A read-only hardware check found another prerequisite: the two routers on
+  each host have different UUIDs, while the low-64-bit-derived native GIDs are
+  identical on both hosts (`fe80::ffff:ffff:ffff:ffff`). Neither is usable as
+  peer-host identity for grouping/election. The design now requires explicit
+  shared host-instance discovery, whose wire layout is still pending.
+- Started the independent prerequisite: at most 16 data-ring frames per core
+  enqueue/repost batch, with DMA lookup/preparation outside the core lock and
+  ownership cursors advanced only after submission. Control traffic and wire
+  v3 are unchanged.
+- Existing offline suite plus six production-function adapter tests pass
+  (88 passing checks total); the new tests also pass ASan/UBSan. Nine mutants
+  compiled and then failed assertions (batch bound, commit, missing frame,
+  TX/RX failed-begin cursors, reserved slot, RX page sequence, short TX tail
+  and CPU synchronization). A first synchronization mutant was rejected by
+  the compiler and was not counted; the compilable variant fails the intended
+  assertion. The code reviewers found no production batching defect; a test
+  completion-helper bug was fixed and repeated 1/15/16-slot refill cycles,
+  unsigned rollover, larger DMA extents and CPU-sync assertions added. These
+  are deterministic API/accounting tests, not kernel lockdep or hardware proof.
+- Module builds pass on max and max2, in separate scratch build directories.
+  With explicit permission to interrupt both servers, gufo was stopped on
+  both hosts and a quiet baseline A completed. Both cables pass SEND smoke
+  and `write 200`; CPU READ, GPU SEND/WRITE/READ, latency and all six perftest
+  gates pass. SEND 2000 n=5: 1,921–1,929 MiB/s/direction; WRITE n=5:
+  1,866–1,912. Baseline boot has no new kernel log entries. Raw evidence is
+  outside the repo in `~/.cache/strix-rdma-lab/rail-batch-a1847691ba7b/`.
+- Both concurrent batching B installs/reboots passed: fresh boot IDs, loaded
+  build IDs, identical module parameters and kernel command lines, both links
+  ACTIVE and zero-copy live. Verbs loaded once after each reboot. No live
+  verbs reload, IOMMU change or push. The identical quiet B suite passes all
+  correctness/GPU/perftest gates: SEND n=5 1,924–1,937 MiB/s/direction;
+  WRITE n=5 1,903–1,906. The 5 MiB exchange retains a 111 ms maximum despite
+  an unchanged ~2.08 ms median; no tail claim is based on the median alone.
+  Forced READ fallback, lost/late READY and lost ACK checks also pass, with
+  injection counters increasing on both peers, fault parameters cleared and
+  final SEND smoke/WRITE passing.
+- The first B CPU profile is **invalid**: device numbering swapped on reboot
+  (strix_nhi0 moved from 1-2.0 to 0-2.0) while the profiler stayed on 1-2.0,
+  so it measured an idle controller. No CPU-saving claim uses those samples.
+  The controlled fresh-boot A2/B2 comparison used physical
+  1-2.0, resolving each host's device dynamically and proving active frame
+  movement during perf-stat. It pins the selected poller CFS on CPU2 and
+  applications on CPU6 in both arms; it is separate from the default-path
+  regression checks. A2's monitor initially rejected macOS's ordinary
+  `Host is down` reboot status; both machines had actually rebooted and no
+  verbs module was loaded. Guarded fresh-boot first-load bring-up resumed
+  successfully without another reboot or live verbs reload. The controlled
+  A2 suite passed, with no new kernel entries; each profiling window placed
+  10.46 GB and moved >2.67M frames in each direction. Controlled A2 SEND n=5:
+  1,886–1,985 MiB/s/direction; WRITE n=5: 1,726–1,986. Its 5 MiB and 20 MiB
+  maxima also show the known long tails (166/131 ms). Both B2 fresh-boot
+  transitions passed identity/parameter/link checks. Controlled B2 also passes:
+  SEND n=5 1,937–1,942 MiB/s/direction; WRITE n=5 1,898–1,907. No material bulk
+  gain is established, and small-operation latency remains comparable.
+- On the correct active pollers, `ring_write_descriptors` cycle-sample share
+  falls from 8.5–10.1% to 2.3–2.6%. Cycles/frame fall 7–14% in the two sampled
+  windows, but instructions/frame increase, frequency is automatic, and
+  poller CPU accounting includes busy spinning (~a core). Do not call this
+  measured application CPU savings or proof of one-poller/four-ring capacity.
+  The known withheld-frame stall is not claimed fixed. Round twenty-two in
+  `docs/ZEROCOPY_VERBS.md` records the full means/percentiles/spreads and limits.
+- Both concurrent standalone gufo restores passed: active/running, ready API,
+  expected model, zero restarts; pollers back to default CFS/affinity. Both
+  verbs links are ACTIVE and accel0 remains enumerated on both machines. The
+  batching modules remain installed/loaded; rollback images are retained.
+  No push and no IOMMU change. Second-cable single-QP aggregation is still
+  unimplemented, with discovery/lifetime/one-poller gates recorded explicitly.
+
 ## 2026-10-23 — perftest runs in full
 - **`ib_{write,send,read}_{lat,bw}` all pass** with default flags plus `-x 0`.
   Latency at 64 B: write 5.5–6.9 µs, send 6.3, read 10.7 (Donnerkeule 7.41 /
