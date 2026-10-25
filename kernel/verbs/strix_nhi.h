@@ -210,20 +210,25 @@ struct sn_stall_snap {
 	bool qp, zc_read_staged, zc_read_armed, response_active, response_sent, response_fallback;
 	struct tb_ring_stats tx, rx;
 };
+struct sn_link;
 struct sn_slot {
 	struct ring_frame frame;
-	struct sn_device *device;
+	struct sn_link *link;
 	void *buffer;
 	bool done, canceled;
 };
-struct sn_device {
-	struct ib_device ib;
+/* One Thunderbolt link (one XDomain service, i.e. one cable): its rings,
+ * slots, HopIDs and path state. A device has exactly one today; rail groups
+ * (docs/RAIL_GROUP.md) will give a device up to two. Everything here is
+ * guarded by device->lock, except slot completion flags (ring_lock) and the
+ * lock-free hints noted below. */
+struct sn_link {
+	struct sn_device *device;
 	struct tb_service *service;
 	struct net_device *netdev;
 	struct notifier_block net_notifier;
-	/* Serializes uverbs objects, worker copies, admission, and property state.
-	 * Ring callbacks only set slot flags under ring_lock; never take lock. */
-	struct mutex lock;
+	/* Ring callbacks only set slot flags under ring_lock; never take
+	 * device->lock. */
 	spinlock_t ring_lock;
 	/* The control RX ring runs in the core's polling mode: its interrupt only
 	 * wakes a sleeping poller, and the poller reaps completed descriptors
@@ -234,21 +239,8 @@ struct sn_device {
 	 * at its start). tb_ring_poll() must never touch a callback-mode ring:
 	 * it would race the core's ring_work for the same frames. */
 	bool rx_polling;
-	/* keepalive_us: when the control TX ring last sent anything; when the
-	 * session last carried real traffic (any frame but SN_CREDIT, either
-	 * way), which bounds the keepalive to keepalive_window_us; and a pending
-	 * request for the engine to send one ignored SN_CREDIT (round nineteen). */
-	u64 last_tx_ns, last_activity_ns;
-	bool keepalive_due;
-	/* Resident poller: replaces the delayed_work whose dispatch latency
-	 * (ring_work then the work item) dominated receive latency.
-	 * poll_kick is the explicit wake latch: wait_event re-tests its
-	 * condition on every wake and sleeps again when it is false, so a
-	 * bare wake_up can be lost when the ring peek has not yet observed
-	 * the frame. Every sn_schedule sets the latch first. */
-	struct task_struct *thread;
-	wait_queue_head_t poll_wait;
-	bool poll_kick;
+	/* keepalive_us: when the control TX ring last sent anything. */
+	u64 last_tx_ns;
 	struct tb_ring *tx_ring, *rx_ring;
 	struct sn_slot tx[SN_RING_SIZE], rx[SN_RING_SIZE];
 	unsigned int tx_head, tx_tail, rx_tail;
@@ -259,6 +251,40 @@ struct sn_device {
 	struct sn_slot data_tx[SN_RING_SIZE], data_rx[SN_RING_SIZE];
 	unsigned int data_tx_head, data_tx_tail, data_rx_head, data_rx_tail;
 	u32 zdata_posted;	/* bytes of the expected burst posted to data_rx_ring */
+	int in_hop, out_hop;
+	/* Zero-copy data-plane HopIDs (second path tuple); -1 when unavailable. */
+	int in_hop2, out_hop2;
+	bool zc_unavail;
+	bool paths_active, rings_started, rx_primed, net_gone;
+	/* The data ring pair is started. Like rings_started for the control pair,
+	 * it makes sn_rings_stop() idempotent: that call is retried while the core
+	 * answers EAGAIN, and tb_ring_stop() warns on a ring already stopped. */
+	bool data_rings_started;
+	bool reset_rings, static_published;
+};
+struct sn_device {
+	struct ib_device ib;
+	/* The single link of this device (see struct sn_link). */
+	struct sn_link *link;
+	/* Serializes uverbs objects, worker copies, admission, and property state,
+	 * for the device and its link. */
+	struct mutex lock;
+	/* keepalive_us: when the session last carried real traffic (any frame but
+	 * SN_CREDIT, either way), which bounds the keepalive to
+	 * keepalive_window_us; and a pending request for the engine to send one
+	 * ignored SN_CREDIT (round nineteen). The link has the TX-idle clock. */
+	u64 last_activity_ns;
+	bool keepalive_due;
+	/* Resident poller: replaces the delayed_work whose dispatch latency
+	 * (ring_work then the work item) dominated receive latency.
+	 * poll_kick is the explicit wake latch: wait_event re-tests its
+	 * condition on every wake and sleeps again when it is false, so a
+	 * bare wake_up can be lost when the ring peek has not yet observed
+	 * the frame. Every sn_schedule sets the latch first. */
+	struct task_struct *thread;
+	wait_queue_head_t poll_wait;
+	bool poll_kick;
+	/* The link's zero-copy data plane is up (set and cleared by ring.c). */
 	bool zdata;
 	/* Latched from the zc_write module parameter when the data plane comes up.
 	 * A per-device field rather than a global read in protocol.c so the offline
@@ -267,16 +293,7 @@ struct sn_device {
 	bool zc_write;
 	/* Latched from the zc_read module parameter the same way; default on. */
 	bool zc_read;
-	int in_hop, out_hop;
-	/* Zero-copy data-plane HopIDs (second path tuple); -1 when unavailable. */
-	int in_hop2, out_hop2;
-	bool zc_unavail;
-	bool paths_active, rings_started, rx_primed, dead, registered, net_gone;
-	/* The data ring pair is started. Like rings_started for the control pair,
-	 * it makes sn_rings_stop() idempotent: that call is retried while the core
-	 * answers EAGAIN, and tb_ring_stop() warns on a ring already stopped. */
-	bool data_rings_started;
-	bool reset_rings, static_published;
+	bool dead, registered;
 	bool have_context, have_pd;
 	unsigned int cq_count, mr_count;
 	u64 pinned, key_serial, qpn_serial;
@@ -357,7 +374,7 @@ struct ib_mr *sn_reg_user_mr(struct ib_pd *, u64, u64, u64, int,
 			   struct ib_dmah *, struct ib_udata *);
 int sn_dereg_mr(struct ib_mr *, struct ib_udata *);
 void sn_schedule(struct sn_device *d);
-int sn_publish(struct sn_device *d);
+int sn_publish(struct sn_link *l);
 void sn_qp_error(struct sn_qp *q, enum ib_wc_status status);
 int sn_complete(struct sn_qp *q, struct sn_wqe *w, bool receive,
 		enum ib_wc_status status, u32 length);
@@ -374,8 +391,8 @@ unsigned int sn_ring_tx_queued(struct sn_device *d);
 /* A CPU pointer to the MR's bytes at address, or NULL when the MR has no
  * kernel mapping that can be read directly (mr.c). */
 const void *sn_mr_cpu(struct sn_mr *m, u64 address);
-int sn_rings_start(struct sn_device *d);
-int sn_rings_stop(struct sn_device *d);
+int sn_rings_start(struct sn_link *l);
+int sn_rings_stop(struct sn_link *l);
 /* The peer sent a frame for another wire version (d->version_mismatch already
  * counted it). Reports the first one in the open; ring.c. */
 void sn_peer_version_mismatch(struct sn_device *d, unsigned int version);
@@ -413,7 +430,7 @@ void sn_stall_snapshot(struct sn_device *d, struct sn_qp *q, int status);
  * superseded attempt can still arrive. */
 bool sn_data_tx_drained(struct sn_device *d);
 void sn_engine_zc_bytes(struct sn_qp *q, u32 bytes);
-int sn_data_rings_start(struct sn_device *d);
+int sn_data_rings_start(struct sn_link *l);
 int sn_mr_ensure_mapped(struct sn_device *d, struct sn_mr *m);
 void sn_engine_receive(struct sn_device *d, const void *frame, size_t bytes);
 void sn_engine_progress(struct sn_device *d);

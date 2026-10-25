@@ -30,7 +30,7 @@ main=$here/../verbs/main.c
 awk '
  /^static int sn_net_event\(/ { f=1 }
  f && /event == NETDEV_UNREGISTER\) ib_device_set_netdev\(&d->ib, NULL, 1\);/ { core=1 }
- f && /d->netdev = NULL;/ { own=1 }
+ f && /l->netdev = NULL;/ { own=1 }
  f && /event == NETDEV_UNREGISTER\) dev_put\(netdev\);/ { if (!core || !own) exit 1; passed=1; exit }
  END { if (!passed) exit 1 }
 ' "$main"
@@ -43,7 +43,7 @@ awk '
 awk '
  /^static void sn_remove\(/ { f=1 }
  f && /kthread_stop\(d->thread\)/ { stopped=1 }
- f && /sn_rings_stop\(d\)/ { if (!stopped) exit 1 }
+ f && /sn_rings_stop\(l\)/ { if (!stopped) exit 1 }
  f && /ib_unregister_device\(/ { if (!stopped) exit 1 }
  f && /ib_dealloc_device\(/ { if (!stopped) exit 1; passed=1; exit }
  END { if (!passed) exit 1 }
@@ -56,7 +56,7 @@ grep -q '\.shutdown = sn_shutdown' "$main"
 awk '
  /^static void sn_shutdown\(/ { f=1 }
  f && /kthread_stop\(d->thread\)/ { stopped=1 }
- f && /sn_rings_stop\(d\)/ { if (!stopped || $0 !~ /--tries/) exit 1; rings=1 }
+ f && /sn_rings_stop\(l\)/ { if (!stopped || $0 !~ /--tries/) exit 1; rings=1 }
  f && /^}/ { if (rings) passed=1; exit }
  END { if (!passed) exit 1 }
 ' "$main"
@@ -66,8 +66,8 @@ printf 'ok - reboot quiesces the poller and the rings first, with a bounded wait
 # a ring already stopped (seen on hardware, 2026-10-12 hot-unplug test).
 awk '
  /^int sn_rings_stop\(/ { f=1 }
- f && /if \(d->data_rings_started\)/ { guard=1 }
- f && /tb_ring_stop\(d->data_(tx|rx)_ring\)/ { if (!guard) exit 1; n++ }
+ f && /if \(l->data_rings_started\)/ { guard=1 }
+ f && /tb_ring_stop\(l->data_(tx|rx)_ring\)/ { if (!guard) exit 1; n++ }
  f && /^}/ { if (n == 2) passed=1; exit }
  END { if (!passed) exit 1 }
 ' "$here/../verbs/ring.c"
@@ -83,5 +83,5 @@ awk '
  f && /hs \? !sn_local_ready\(&d->ready\) : !sn_ready\(&d->ready\)/ { if (hs) { passed=1; exit } }
  END { if (!passed) exit 1 }
 ' "$here/../verbs/ring.c"
-grep -F 'tb_property_add_immediate(dir, "rxhop", d->in_hop)' "$main" >/dev/null
+grep -F 'tb_property_add_immediate(dir, "rxhop", l->in_hop)' "$main" >/dev/null
 printf 'ok - wire handshake: no DATA property, handshake gate, static rxhop rendezvous (source contract)\n'

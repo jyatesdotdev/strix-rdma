@@ -40,14 +40,20 @@ struct sn_mr {
     int map_error;
     unsigned int lookups, maps, syncs;
 };
+struct sn_link;
 struct sn_device {
     int lock;
-    bool zdata, dead, reset_rings;
+    bool zdata, dead;
+    struct sn_link *link;
+    u64 tx_frames;
+};
+struct sn_link {
+    struct sn_device *device;
+    bool reset_rings;
     struct tb_ring *data_tx_ring, *data_rx_ring;
     struct sn_slot data_tx[SN_RING_SIZE], data_rx[SN_RING_SIZE];
     unsigned int data_tx_head, data_tx_tail, data_rx_head, data_rx_tail;
     u32 zdata_posted;
-    u64 tx_frames;
 };
 struct sn_qp { struct sn_mr *zc_mr; u64 zc_address; u32 zc_total; };
 static struct tb_ring *core_locked;
@@ -84,10 +90,10 @@ static void __tb_ring_batch_commit(struct tb_ring *r, unsigned long flags)
     assert(r->batch_count);
     r->commits++; r->locked = false; core_locked = NULL;
 }
-static bool sn_slot_done(struct sn_device *d, struct sn_slot *s)
+static bool sn_slot_done(struct sn_link *l, struct sn_slot *s)
 {
     bool done = s->done;
-    assert(d->lock && !core_locked);
+    assert(l->device->lock && !core_locked);
     if (done) s->done = false;
     return done;
 }
@@ -115,12 +121,14 @@ static void dma_sync_sg_for_device(void *dev, void *sgl, int nents, int directio
 }
 #include "native-ring.inc"
 
-static void init(struct sn_device *d, struct tb_ring *tx, struct tb_ring *rx, struct sn_mr *m)
+static void init(struct sn_device *d, struct sn_link *l, struct tb_ring *tx, struct tb_ring *rx, struct sn_mr *m)
 {
     assert(!core_locked);
-    memset(d, 0, sizeof(*d)); memset(tx, 0, sizeof(*tx)); memset(rx, 0, sizeof(*rx));
+    memset(d, 0, sizeof(*d)); memset(l, 0, sizeof(*l));
+    memset(tx, 0, sizeof(*tx)); memset(rx, 0, sizeof(*rx));
     memset(m, 0, sizeof(*m));
-    d->lock = 1; d->zdata = true; d->data_tx_ring = tx; d->data_rx_ring = rx;
+    d->lock = 1; d->zdata = true; d->link = l; l->device = d;
+    l->data_tx_ring = tx; l->data_rx_ring = rx;
     tx->running = rx->running = true; tx->tx = true;
     m->base = 0x100000; m->size = 1024 * 1024; m->extent = SN_FRAME;
     m->map_dev = m; m->umem = &umem;
@@ -141,19 +149,19 @@ static void complete_tx(struct sn_device *d, struct tb_ring *r, unsigned int cou
         /* frame is the first member; core and software counters have
          * independent origins and may already have wrapped. */
         struct sn_slot *s = (struct sn_slot *)f;
-        assert(s >= d->data_tx && s < d->data_tx + SN_RING_SIZE);
+        assert(s >= d->link->data_tx && s < d->link->data_tx + SN_RING_SIZE);
         assert(!s->done);
         s->done = true;
     }
 }
 static void test_tx_window(void)
 {
-    struct sn_device d; struct tb_ring tx, rx; struct sn_mr m;
+    struct sn_device d; struct sn_link L; struct tb_ring tx, rx; struct sn_mr m;
     u32 total = 70 * SN_FRAME + 13, offset = 0;
-    init(&d, &tx, &rx, &m);
-    d.data_tx_head = d.data_tx_tail = SN_RING_SIZE - 2; /* slot wrap */
+    init(&d, &L, &tx, &rx, &m);
+    L.data_tx_head = L.data_tx_tail = SN_RING_SIZE - 2; /* slot wrap */
     assert(sn_data_burst(&d, &m, m.base, total, &offset) == -EAGAIN);
-    assert(offset == 63 * SN_FRAME && d.data_tx_head - d.data_tx_tail == 63);
+    assert(offset == 63 * SN_FRAME && L.data_tx_head - L.data_tx_tail == 63);
     assert(tx.begins == 4 && tx.commits == 4 && d.tx_frames == 63);
     check_frames(&tx, &m, 63, total);
     unsigned int begins = tx.begins;
@@ -169,26 +177,26 @@ static void test_tx_window(void)
 }
 static void test_tx_failures(void)
 {
-    struct sn_device d; struct tb_ring tx, rx; struct sn_mr m;
+    struct sn_device d; struct sn_link L; struct tb_ring tx, rx; struct sn_mr m;
     u32 total = 40 * SN_FRAME, offset = 0;
-    init(&d, &tx, &rx, &m);
+    init(&d, &L, &tx, &rx, &m);
     tx.running = false;
     assert(sn_data_burst(&d, &m, m.base, total, &offset) == -ESHUTDOWN);
-    assert(!offset && !d.data_tx_head && !d.tx_frames && !tx.recorded && !core_locked);
+    assert(!offset && !L.data_tx_head && !d.tx_frames && !tx.recorded && !core_locked);
     tx.running = true; tx.fail_begin = tx.begins + 2;
     assert(sn_data_burst(&d, &m, m.base, total, &offset) == -ESHUTDOWN);
-    assert(offset == 16 * SN_FRAME && d.data_tx_head == 16 && d.tx_frames == 16);
+    assert(offset == 16 * SN_FRAME && L.data_tx_head == 16 && d.tx_frames == 16);
     assert(tx.commits == 1);
     check_frames(&tx, &m, 16, total);
     tx.fail_begin = 0;
     assert(!sn_data_burst(&d, &m, m.base, total, &offset));
-    assert(offset == total && d.data_tx_head == 40 && d.tx_frames == 40);
+    assert(offset == total && L.data_tx_head == 40 && d.tx_frames == 40);
     check_frames(&tx, &m, 40, total);
 
-    init(&d, &tx, &rx, &m); offset = 0;
+    init(&d, &L, &tx, &rx, &m); offset = 0;
     m.fail_address = m.base + 17 * SN_FRAME;
     assert(sn_data_burst(&d, &m, m.base, total, &offset) == -EFAULT);
-    assert(offset == 16 * SN_FRAME && d.data_tx_head == 16 && tx.commits == 1);
+    assert(offset == 16 * SN_FRAME && L.data_tx_head == 16 && tx.commits == 1);
     m.fail_address = 0;
     assert(!sn_data_burst(&d, &m, m.base, total, &offset));
     check_frames(&tx, &m, 40, total);
@@ -196,41 +204,41 @@ static void test_tx_failures(void)
 }
 static void test_rx_window(void)
 {
-    struct sn_device d; struct tb_ring tx, rx; struct sn_mr m;
-    init(&d, &tx, &rx, &m);
+    struct sn_device d; struct sn_link L; struct tb_ring tx, rx; struct sn_mr m;
+    init(&d, &L, &tx, &rx, &m);
     struct sn_qp q = { &m, m.base, 70 * SN_FRAME + 13 };
-    d.data_rx_head = d.data_rx_tail = SN_RING_SIZE - 2;
+    L.data_rx_head = L.data_rx_tail = SN_RING_SIZE - 2;
     assert(!sn_zdata_repost(&d, &q));
-    assert(d.zdata_posted == 63 * SN_FRAME && d.data_rx_head - d.data_rx_tail == 63);
+    assert(L.zdata_posted == 63 * SN_FRAME && L.data_rx_head - L.data_rx_tail == 63);
     assert(rx.commits == 4 && rx.recorded == 63);
     assert(!sn_zdata_repost(&d, &q) && rx.commits == 4);
     /* Model the caller harvesting 16 RX completions, freeing those slots. */
-    rx.tail += 16; d.data_rx_tail += 16;
+    rx.tail += 16; L.data_rx_tail += 16;
     assert(!sn_zdata_repost(&d, &q));
-    assert(d.zdata_posted == q.zc_total && rx.commits == 5);
+    assert(L.zdata_posted == q.zc_total && rx.commits == 5);
     check_frames(&rx, &m, 71, q.zc_total);
     assert(!sn_zdata_repost(&d, &q) && rx.commits == 5);
     puts("ok - data RX batches: bounded window, wrap, repost accounting, short tail and no empty batch");
 }
 static void test_rx_failures(void)
 {
-    struct sn_device d; struct tb_ring tx, rx; struct sn_mr m;
-    init(&d, &tx, &rx, &m);
+    struct sn_device d; struct sn_link L; struct tb_ring tx, rx; struct sn_mr m;
+    init(&d, &L, &tx, &rx, &m);
     struct sn_qp q = { &m, m.base, 40 * SN_FRAME };
     rx.fail_begin = 1;
     assert(sn_zdata_repost(&d, &q) == -ESHUTDOWN);
-    assert(!d.data_rx_head && !d.zdata_posted && !rx.recorded && !core_locked);
+    assert(!L.data_rx_head && !L.zdata_posted && !rx.recorded && !core_locked);
     rx.fail_begin = rx.begins + 2;
     assert(sn_zdata_repost(&d, &q) == -ESHUTDOWN);
-    assert(d.data_rx_head == 16 && d.zdata_posted == 16 * SN_FRAME && rx.commits == 1);
+    assert(L.data_rx_head == 16 && L.zdata_posted == 16 * SN_FRAME && rx.commits == 1);
     rx.fail_begin = 0;
     assert(!sn_zdata_repost(&d, &q));
     check_frames(&rx, &m, 40, q.zc_total);
 
-    init(&d, &tx, &rx, &m);
+    init(&d, &L, &tx, &rx, &m);
     m.fail_address = m.base + 17 * SN_FRAME;
     assert(sn_zdata_repost(&d, &q) == -EFAULT);
-    assert(d.data_rx_head == 16 && d.zdata_posted == 16 * SN_FRAME && rx.commits == 1);
+    assert(L.data_rx_head == 16 && L.zdata_posted == 16 * SN_FRAME && rx.commits == 1);
     m.fail_address = 0;
     assert(!sn_zdata_repost(&d, &q));
     check_frames(&rx, &m, 40, q.zc_total);
@@ -238,13 +246,13 @@ static void test_rx_failures(void)
 }
 static void test_repeated_refill(void)
 {
-    struct sn_device d; struct tb_ring tx, rx; struct sn_mr m;
+    struct sn_device d; struct sn_link L; struct tb_ring tx, rx; struct sn_mr m;
     const unsigned int completed[] = {1, 15, 16};
     u32 total = 180 * SN_FRAME + 13, offset = 0;
     unsigned int pass = 0, calls = 1;
-    init(&d, &tx, &rx, &m);
+    init(&d, &L, &tx, &rx, &m);
     m.extent = 16 * SN_FRAME; /* DMA extents can span many frames. */
-    d.data_tx_head = d.data_tx_tail = UINT_MAX - 3;
+    L.data_tx_head = L.data_tx_tail = UINT_MAX - 3;
     tx.head = tx.tail = UINT_MAX - 17;
     assert(sn_data_burst(&d, &m, m.base, total, &offset) == -EAGAIN);
     while (offset < total) {
@@ -254,54 +262,54 @@ static void test_repeated_refill(void)
         int ret = sn_data_burst(&d, &m, m.base, total, &offset);
         calls++;
         assert(ret == (offset < total ? -EAGAIN : 0));
-        assert(d.data_tx_head - d.data_tx_tail == tx.head - tx.tail);
+        assert(L.data_tx_head - L.data_tx_tail == tx.head - tx.tail);
         check_frames(&tx, &m, (offset + SN_FRAME - 1) / SN_FRAME, total);
     }
     complete_tx(&d, &tx, tx.head - tx.tail);
     assert(!sn_data_burst(&d, &m, m.base, total, &offset)); calls++;
-    assert(d.data_tx_head == d.data_tx_tail && tx.head == tx.tail);
+    assert(L.data_tx_head == L.data_tx_tail && tx.head == tx.tail);
     assert(m.syncs == calls && m.maps == calls);
     check_frames(&tx, &m, 181, total);
 
-    init(&d, &tx, &rx, &m);
+    init(&d, &L, &tx, &rx, &m);
     m.extent = 16 * SN_FRAME;
     struct sn_qp q = { &m, m.base, total };
-    d.data_rx_head = d.data_rx_tail = UINT_MAX - 3;
+    L.data_rx_head = L.data_rx_tail = UINT_MAX - 3;
     rx.head = rx.tail = UINT_MAX - 17;
     pass = 0;
     assert(!sn_zdata_repost(&d, &q));
-    while (d.zdata_posted < total) {
+    while (L.zdata_posted < total) {
         unsigned int count = min(completed[pass++ % 3], rx.head - rx.tail);
         assert(count);
         for (unsigned int i = 0; i < count; i++) {
             assert(rx.owned[rx.tail++ % SN_RING_SIZE] ==
-                   &d.data_rx[d.data_rx_tail++ % SN_RING_SIZE].frame);
+                   &L.data_rx[L.data_rx_tail++ % SN_RING_SIZE].frame);
         }
         assert(!sn_zdata_repost(&d, &q));
-        assert(d.data_rx_head - d.data_rx_tail == rx.head - rx.tail);
-        check_frames(&rx, &m, (d.zdata_posted + SN_FRAME - 1) / SN_FRAME, total);
+        assert(L.data_rx_head - L.data_rx_tail == rx.head - rx.tail);
+        check_frames(&rx, &m, (L.zdata_posted + SN_FRAME - 1) / SN_FRAME, total);
     }
     check_frames(&rx, &m, 181, total);
     puts("ok - repeated TX/RX partial refills preserve ownership through unsigned rollover and multi-frame DMA extents; CPU TX sync retained");
 }
 static void test_admission_and_gpu(void)
 {
-    struct sn_device d; struct tb_ring tx, rx; struct sn_mr m;
+    struct sn_device d; struct sn_link L; struct tb_ring tx, rx; struct sn_mr m;
     u32 offset = 0;
-    init(&d, &tx, &rx, &m);
+    init(&d, &L, &tx, &rx, &m);
     d.dead = true;
     assert(sn_data_burst(&d, &m, m.base, SN_FRAME, &offset) == -ENOLINK && !m.maps);
-    d.dead = false; d.reset_rings = true;
+    d.dead = false; L.reset_rings = true;
     assert(sn_data_burst(&d, &m, m.base, SN_FRAME, &offset) == -ENOLINK && !m.maps);
-    d.reset_rings = false; m.map_error = -ENOMEM;
+    L.reset_rings = false; m.map_error = -ENOMEM;
     assert(sn_data_burst(&d, &m, m.base, SN_FRAME, &offset) == -ENOMEM && !tx.begins);
     m.map_error = 0; m.dmabuf = &m;
     assert(!sn_data_burst(&d, &m, m.base, SN_FRAME, &offset));
     assert(!m.syncs && offset == SN_FRAME && tx.commits == 1);
     check_frames(&tx, &m, 1, SN_FRAME);
 
-    init(&d, &tx, &rx, &m); offset = 0;
-    d.data_tx_head = 1; d.data_tx[0].done = d.data_tx[0].canceled = true;
+    init(&d, &L, &tx, &rx, &m); offset = 0;
+    L.data_tx_head = 1; L.data_tx[0].done = L.data_tx[0].canceled = true;
     assert(sn_data_burst(&d, &m, m.base, SN_FRAME, &offset) == -EIO);
     assert(!offset && !tx.begins);
     struct sn_qp q = {0};

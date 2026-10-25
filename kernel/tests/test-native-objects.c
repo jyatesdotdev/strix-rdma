@@ -137,9 +137,11 @@ struct sn_qp { struct ib_qp ib; struct { int qp_state; unsigned max_rd_atomic; }
 	struct { struct { unsigned max_send_wr, max_recv_wr; } cap; } init;
 	struct sn_wqe sq[SN_QUEUE_DEPTH], rq[SN_QUEUE_DEPTH]; unsigned sq_head, sq_count, rq_head, rq_count;
 	bool all_signaled, bound, destroying; u64 progress_deadline; };
+/* Only the link's service is reached here (the DMA-BUF import's device). */
+struct sn_link { struct tb_service *service; };
 struct sn_device { struct ib_device ib; int lock; bool dead;
 	struct list_head mrs; unsigned mr_count; u64 pinned, key_serial; struct ib_qp wc_qp[2];
-	struct tb_service *service; };
+	struct sn_link *link; };
 struct ib_sge { u64 addr; u32 length, lkey; };
 struct ib_send_wr { const struct ib_send_wr *next; u64 wr_id;
 	int opcode, send_flags, num_sge; struct ib_sge *sg_list; union { __be32 imm_data; } ex; };
@@ -353,7 +355,8 @@ static void dmabuf_registration(void)
 	struct sn_mr *g;
 
 	setup();
-	pd.device = &d.ib; d.service = &svc; d.key_serial = 40; imports = 0;
+	static struct sn_link link; link.service = &svc;
+	pd.device = &d.ib; d.link = &link; d.key_serial = 40; imports = 0;
 	/* Rejected before any import. */
 	assert(PTR_ERR(sn_reg_user_mr_dmabuf(&pd, 100, 4096, 0x10000, 3, rw, NULL, NULL)) == -EINVAL);
 	assert(PTR_ERR(sn_reg_user_mr_dmabuf(&pd, 0, 4096, 0x10010, 3, rw, NULL, NULL)) == -EINVAL);

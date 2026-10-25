@@ -103,9 +103,9 @@ int sn_mr_ensure_mapped(struct sn_device *d, struct sn_mr *m)
 	/* A GPU MR is mapped for the NHI by its exporter at registration. */
 	if (m->map_nents || m->dmabuf)
 		return 0;
-	if (!d->rx_ring)
+	if (!d->link->rx_ring)
 		return -ENODEV;
-	dev = tb_ring_dma_device(d->rx_ring);
+	dev = tb_ring_dma_device(d->link->rx_ring);
 	n = dma_map_sg(dev, m->umem->sgt_append.sgt.sgl,
 		m->umem->sgt_append.sgt.orig_nents, DMA_BIDIRECTIONAL);
 	if (!n)
@@ -245,7 +245,7 @@ struct ib_mr *sn_reg_user_mr_dmabuf(struct ib_pd *pd, u64 offset, u64 length,
 	mutex_unlock(&d->lock);
 
 	umem = ib_umem_dmabuf_get_pinned_with_dma_device(&d->ib,
-		tb_service_parent(d->service)->tb->nhi->dev, offset, length,
+		tb_service_parent(d->link->service)->tb->nhi->dev, offset, length,
 		fd, access);
 	if (IS_ERR(umem)) {
 		ret = PTR_ERR(umem);
@@ -273,7 +273,7 @@ struct ib_mr *sn_reg_user_mr_dmabuf(struct ib_pd *pd, u64 offset, u64 length,
 	m->base = iova; m->size = length; m->pinned = pinned; m->access = access;
 	m->ib.iova = iova; m->ib.length = length;
 	/* The exporter's mapping, trimmed to the MR, is the NHI mapping. */
-	m->map_dev = tb_service_parent(d->service)->tb->nhi->dev;
+	m->map_dev = tb_service_parent(d->link->service)->tb->nhi->dev;
 	m->map_nents = umem->umem.sgt_append.sgt.nents;
 	m->cur_sg = NULL; m->cur_idx = 0; m->cur_off = 0;
 	list_add_tail(&m->entry, &d->mrs);

@@ -127,9 +127,9 @@ static int sn_query_port(struct ib_device *ib, u32 port, struct ib_port_attr *a)
 	if (port != 1) return -EINVAL;
 	memset(a, 0, sizeof(*a));
 	mutex_lock(&d->lock);
-	a->state = !d->dead && !d->reset_rings && sn_ready(&d->ready) &&
-		!smp_load_acquire(&tb_service_parent(d->service)->native_dma_stopping) &&
-		!READ_ONCE(tb_service_parent(d->service)->is_unplugged) ? IB_PORT_ACTIVE : IB_PORT_DOWN;
+	a->state = !d->dead && !d->link->reset_rings && sn_ready(&d->ready) &&
+		!smp_load_acquire(&tb_service_parent(d->link->service)->native_dma_stopping) &&
+		!READ_ONCE(tb_service_parent(d->link->service)->is_unplugged) ? IB_PORT_ACTIVE : IB_PORT_DOWN;
 	a->phys_state = a->state == IB_PORT_ACTIVE ? IB_PORT_PHYS_STATE_LINK_UP : IB_PORT_PHYS_STATE_DISABLED;
 	a->max_mtu = a->active_mtu = IB_MTU_4096;
 	a->gid_tbl_len = a->pkey_tbl_len = 1;
@@ -526,8 +526,8 @@ static ssize_t native_stats_show(struct device *dev, struct device_attribute *at
 	n += sysfs_emit_at(buf, n,
 		"zdata %d\ndata_tx_head %u\ndata_tx_tail %u\ndata_rx_head %u\n"
 		"data_rx_tail %u\nzdata_posted %u\n",
-		d->zdata, d->data_tx_head, d->data_tx_tail,
-		d->data_rx_head, d->data_rx_tail, d->zdata_posted);
+		d->zdata, d->link->data_tx_head, d->link->data_tx_tail,
+		d->link->data_rx_head, d->link->data_rx_tail, d->link->zdata_posted);
 	if (d->qp) {
 		struct sn_qp *q = d->qp;
 

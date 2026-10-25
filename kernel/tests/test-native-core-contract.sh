@@ -18,7 +18,7 @@ awk '
  END { if (!passed) exit 1 }
 ' "$main"
 grep -F 'tb_xdomain_try_disable_native_paths(xd)' "$ring" >/dev/null
-grep -F 'tb_xdomain_try_enable_native_paths(xd, d->out_hop, d->tx_ring->hop,' "$ring" >/dev/null
+grep -F 'tb_xdomain_try_enable_native_paths(xd, l->out_hop, l->tx_ring->hop,' "$ring" >/dev/null
 if grep -E 'tb_xdomain_(enable_paths|disable_paths|disable_all_paths)|tb_unregister_protocol_handler' "$ring" "$main" >/dev/null; then
     echo 'native driver must not use generic XDomain path or protocol APIs' >&2; exit 1
 fi
@@ -51,9 +51,9 @@ awk '
  END { if (!passed) exit 1 }
 ' "$core"
 grep -F 'if (ret && ret != -ENODEV) return ret;' "$ring" >/dev/null
-grep -F 'd->reset_rings = true;' "$main" >/dev/null
-grep -F 'if (d->reset_rings)' "$main" >/dev/null
-grep -F 'd->dead || d->reset_rings || !sn_ready' "$ring" >/dev/null
+grep -F 'l->reset_rings = true;' "$main" >/dev/null
+grep -F 'if (l->reset_rings)' "$main" >/dev/null
+grep -F 'if (d->dead || l->reset_rings ||' "$ring" >/dev/null
 # Freeze the audited CM decision shape and evaluate its actual case values.
 # The core pre-fills uverbs_cmd_mask with the legacy write commands libibverbs
 # uses for PD/MR/QP/query; the driver must extend it, never replace it.
@@ -63,7 +63,8 @@ for command in ALLOC_PD REG_MR MODIFY_QP QUERY_QP QUERY_DEVICE GET_CONTEXT; do
     grep -F "BIT_ULL(IB_USER_VERBS_CMD_$command)" "$tmp/alloc-device" >/dev/null
 done
 sed -n '/struct tb \*icm_probe(/,$p' "$src/drivers/thunderbolt/icm.c" > "$tmp/icm-probe"
-grep -F 'switch (nhi->pdev->device)' "$tmp/icm-probe" >/dev/null
+# 7.1 switched on nhi->pdev->device; 7.2 caches it in a local pdev first.
+grep -E 'switch \((nhi->)?pdev->device\)' "$tmp/icm-probe" >/dev/null
 grep -F 'if (!icm->is_supported || !icm->is_supported(tb))' "$tmp/icm-probe" >/dev/null
 sed -n '/static struct tb \*nhi_select_cm(/,/static int nhi_probe(/p' "$src/drivers/thunderbolt/nhi.c" > "$tmp/cm"
 grep -F 'tb = icm_probe(nhi);' "$tmp/cm" >/dev/null

@@ -204,18 +204,18 @@ static void sn_gid_from_uuid(union ib_gid *gid, const uuid_t *uuid)
  * The dynamic session handshake is wire-carried (HELLO/BIND), so the property
  * channel only ever carries this single inline VALUE, the class of property
  * that round-trips reliably. */
-int sn_publish(struct sn_device *d)
+int sn_publish(struct sn_link *l)
 {
-	struct tb_service *svc = d->service;
+	struct tb_service *svc = l->service;
 	struct tb_property_dir *dir, *old;
 	int ret;
 
 	dir = tb_property_create_dir(&sn_uuid);
 	if (!dir) return -ENOMEM;
-	ret = tb_property_add_immediate(dir, "rxhop", d->in_hop);
+	ret = tb_property_add_immediate(dir, "rxhop", l->in_hop);
 	if (ret) { tb_property_free_dir(dir); return ret; }
-	if (d->in_hop2 >= 0) {
-		ret = tb_property_add_immediate(dir, "rxhop2", d->in_hop2);
+	if (l->in_hop2 >= 0) {
+		ret = tb_property_add_immediate(dir, "rxhop2", l->in_hop2);
 		if (ret) { tb_property_free_dir(dir); return ret; }
 	}
 	mutex_lock(&svc->lock);
@@ -225,9 +225,9 @@ int sn_publish(struct sn_device *d)
 	tb_property_free_dir(old);
 	return tb_service_try_native_properties_changed(svc);
 }
-static int sn_remote_rxhop(struct sn_device *d, const char *key, u64 *hop)
+static int sn_remote_rxhop(struct sn_link *l, const char *key, u64 *hop)
 {
-	struct tb_service *svc = d->service;
+	struct tb_service *svc = l->service;
 	struct tb_property *p;
 	int ret = -EAGAIN;
 
@@ -239,38 +239,39 @@ static int sn_remote_rxhop(struct sn_device *d, const char *key, u64 *hop)
 	mutex_unlock(&svc->lock);
 	return ret;
 }
-static int sn_refresh(struct sn_device *d)
+static int sn_refresh(struct sn_link *l)
 {
-	struct tb_xdomain *xd = tb_service_parent(d->service);
+	struct sn_device *d = l->device;
+	struct tb_xdomain *xd = tb_service_parent(l->service);
 	u64 hop;
 	int ret;
 
-	if (d->out_hop < 0) {
-		ret = sn_remote_rxhop(d, "rxhop", &hop);
+	if (l->out_hop < 0) {
+		ret = sn_remote_rxhop(l, "rxhop", &hop);
 		if (ret) return ret;
 		if (hop < 8 || hop > xd->remote_max_hopid) return -EPROTO;
 		ret = tb_xdomain_alloc_out_hopid(xd, hop);
 		if (ret < 0) return ret;
 		if (ret != hop) { tb_xdomain_release_out_hopid(xd, ret); return -EBUSY; }
-		d->out_hop = ret;
+		l->out_hop = ret;
 	}
-	if (d->out_hop2 < 0 && d->in_hop2 >= 0) {
-		ret = sn_remote_rxhop(d, "rxhop2", &hop);
+	if (l->out_hop2 < 0 && l->in_hop2 >= 0) {
+		ret = sn_remote_rxhop(l, "rxhop2", &hop);
 		if (!ret && hop >= 8 && hop <= xd->remote_max_hopid) {
 			ret = tb_xdomain_alloc_out_hopid(xd, hop);
 			if (ret >= 0) {
 				if (ret != hop) { tb_xdomain_release_out_hopid(xd, ret); return -EBUSY; }
-				d->out_hop2 = ret;
+				l->out_hop2 = ret;
 			}
 		}
 	}
-	if (!d->rings_started && d->ready.carrier)
-		return sn_rings_start(d);
+	if (!l->rings_started && d->ready.carrier)
+		return sn_rings_start(l);
 	/* Retry a pending data-tuple enable after an earlier busy core. */
-	if (d->rings_started && !d->zdata && !d->zc_unavail && d->data_tx_ring) {
-		ret = sn_data_rings_start(d);
+	if (l->rings_started && !d->zdata && !l->zc_unavail && l->data_tx_ring) {
+		ret = sn_data_rings_start(l);
 		if (ret == -ENOMEM)
-			d->zc_unavail = true;
+			l->zc_unavail = true;
 		else if (ret && ret != -EAGAIN && ret != -ENODEV)
 			return ret;
 	}
@@ -280,6 +281,7 @@ static int sn_refresh(struct sn_device *d)
  * the poller re-passes immediately instead of sleeping. */
 static bool sn_pass(struct sn_device *d)
 {
+	struct sn_link *l = d->link;
 	bool active, was_active, progress;
 	unsigned long long rx0, tx0;
 	int ret, budget;
@@ -297,34 +299,34 @@ static bool sn_pass(struct sn_device *d)
 	was_active = sn_ready(&d->ready);
 	/* TB-IP is optional: without it the wire handshake alone proves link and
 	 * peer liveness (the XDomain's existence means the link enumerated). */
-	d->ready.carrier = d->netdev ? netif_running(d->netdev) && netif_carrier_ok(d->netdev) : true;
+	d->ready.carrier = l->netdev ? netif_running(l->netdev) && netif_carrier_ok(l->netdev) : true;
 	ret = 0;
 	/* Latch even a down/up event entirely between worker passes. Do not
 	 * overwrite the loss with current carrier and reuse the old DMA paths. */
-	if (d->reset_rings) {
-		ret = sn_rings_stop(d);
-		if (!ret) d->reset_rings = false;
+	if (l->reset_rings) {
+		ret = sn_rings_stop(l);
+		if (!ret) l->reset_rings = false;
 	}
-	if (!ret) ret = sn_refresh(d);
+	if (!ret) ret = sn_refresh(l);
 	if (ret) {
 		d->ready.peer_ready = 0;
 		if (d->qp && d->qp->bound) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
 	}
-	if ((ret != -EAGAIN && ret) || d->net_gone ||
-	    smp_load_acquire(&tb_service_parent(d->service)->native_dma_stopping)) {
+	if ((ret != -EAGAIN && ret) || l->net_gone ||
+	    smp_load_acquire(&tb_service_parent(l->service)->native_dma_stopping)) {
 		d->dead = true;
 		if (d->qp) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
 	}
 	/* Static rendezvous is a one-shot immediate; retry until the core takes it. */
-	if (!d->static_published) {
-		ret = sn_publish(d);
-		if (!ret) d->static_published = true;
+	if (!l->static_published) {
+		ret = sn_publish(l);
+		if (!ret) l->static_published = true;
 		else if (ret != -EAGAIN)
 			pr_notice_ratelimited("strix_nhi: static rendezvous publish failed: %d\n", ret);
 	}
 	active = !d->dead && sn_ready(&d->ready);
-	if ((!d->ready.carrier || d->dead) && d->tx_ring)
-		sn_rings_stop(d);
+	if ((!d->ready.carrier || d->dead) && l->tx_ring)
+		sn_rings_stop(l);
 	/* Drain-until-idle with a bounded budget, then release the lock so uverbs
 	 * (poll_cq etc.) gets in during sustained bursts. Bursts reschedule at
 	 * zero delay; idle work falls through to the bounded spin below. */
@@ -402,7 +404,7 @@ static int sn_thread(void *arg)
 			u64 now = ktime_get_ns();
 
 			if (ka && sn_ready(&d->ready) && !READ_ONCE(d->keepalive_due) &&
-			    now - READ_ONCE(d->last_tx_ns) >= (u64)ka * 1000 &&
+			    now - READ_ONCE(d->link->last_tx_ns) >= (u64)ka * 1000 &&
 			    now - READ_ONCE(d->last_activity_ns) <
 				    (u64)READ_ONCE(keepalive_window_us) * 1000) {
 				WRITE_ONCE(d->keepalive_due, true);
@@ -476,12 +478,13 @@ static struct net_device *sn_find_netdev(struct tb_service *svc)
 }
 static int sn_net_event(struct notifier_block *nb, unsigned long event, void *ptr)
 {
-	struct sn_device *d = container_of(nb, struct sn_device, net_notifier);
+	struct sn_link *l = container_of(nb, struct sn_link, net_notifier);
+	struct sn_device *d = l->device;
 	struct net_device *netdev = netdev_notifier_info_to_dev(ptr);
 
-	/* d->netdev is set before this notifier is registered, then changes only
+	/* l->netdev is set before this notifier is registered, then changes only
 	 * here (rtnl-serialized, written under d->lock for the worker). */
-	if (!netdev || netdev != d->netdev) return NOTIFY_DONE;
+	if (!netdev || netdev != l->netdev) return NOTIFY_DONE;
 	/* thunderbolt-net unregistration waits in netdev_wait_allrefs for every
 	 * reference, and the RDMA core never drops a port netdev on its own for
 	 * NETDEV_UNREGISTER. Release both now; the device stays dead until the
@@ -496,8 +499,8 @@ static int sn_net_event(struct notifier_block *nb, unsigned long event, void *pt
 			d->next_hello = 0;
 		}
 		d->ready.carrier = 0;
-		d->reset_rings = true;
-		if (event == NETDEV_UNREGISTER) { d->net_gone = true; d->netdev = NULL; }
+		l->reset_rings = true;
+		if (event == NETDEV_UNREGISTER) { l->net_gone = true; l->netdev = NULL; }
 		d->control_count = 0;
 		if (d->qp) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
 	}
@@ -509,6 +512,7 @@ static int sn_net_event(struct notifier_block *nb, unsigned long event, void *pt
 static int sn_probe(struct tb_service *svc, const struct tb_service_id *id)
 {
 	struct sn_device *d;
+	struct sn_link *l;
 	struct tb_xdomain *xd = tb_service_parent(svc);
 	struct net_device *netdev;
 	int ret;
@@ -519,13 +523,16 @@ static int sn_probe(struct tb_service *svc, const struct tb_service_id *id)
 	netdev = sn_find_netdev(svc);
 	/* TB-IP is optional: absent it the wire handshake alone proves link and
 	 * peer liveness, and the zero-copy data plane gets its ring HopID. */
+	l = kzalloc(sizeof(*l), GFP_KERNEL);
+	if (!l) { dev_put(netdev); return -ENOMEM; }
 	d = ib_alloc_device(sn_device, ib);
-	if (!d) { dev_put(netdev); return -ENOMEM; }
-	d->service = svc; d->netdev = netdev;
-	d->in_hop = d->out_hop = -1;
-	d->in_hop2 = d->out_hop2 = -1;
+	if (!d) { dev_put(netdev); kfree(l); return -ENOMEM; }
+	d->link = l; l->device = d;
+	l->service = svc; l->netdev = netdev;
+	l->in_hop = l->out_hop = -1;
+	l->in_hop2 = l->out_hop2 = -1;
 	d->caps = SN_CAPS_V1;
-	mutex_init(&d->lock); spin_lock_init(&d->ring_lock);
+	mutex_init(&d->lock); spin_lock_init(&l->ring_lock);
 	init_waitqueue_head(&d->poll_wait);
 	INIT_LIST_HEAD(&d->mrs);
 	do { d->ready.local_epoch = get_random_u64(); } while (!d->ready.local_epoch);
@@ -536,12 +543,12 @@ static int sn_probe(struct tb_service *svc, const struct tb_service_id *id)
 	 * gate on its carrier. */
 	ret = tb_xdomain_alloc_in_hopid(xd, 10);
 	if (ret < 0) goto free;
-	d->in_hop = ret;
+	l->in_hop = ret;
 	/* A second HopID for the zero-copy data plane; absence is not fatal
 	 * (staged-only when thunderbolt-net holds the low HopIDs). */
-	ret = tb_xdomain_alloc_in_hopid(xd, d->in_hop + 1);
+	ret = tb_xdomain_alloc_in_hopid(xd, l->in_hop + 1);
 	if (ret >= 0)
-		d->in_hop2 = ret;
+		l->in_hop2 = ret;
 	d->ib.node_type = RDMA_NODE_IB_CA;
 	d->ib.phys_port_cnt = 1; d->ib.num_comp_vectors = 1;
 	memcpy(&d->ib.node_guid, d->gid.raw + 8, 8);
@@ -558,14 +565,15 @@ static int sn_probe(struct tb_service *svc, const struct tb_service_id *id)
 		/* After set_netdev: an unregistration that already raced past the
 		 * lookup is rebroadcast by netdev_wait_allrefs_any while references
 		 * remain. */
-		d->net_notifier.notifier_call = sn_net_event;
-		ret = register_netdevice_notifier(&d->net_notifier);
+		l->net_notifier.notifier_call = sn_net_event;
+		ret = register_netdevice_notifier(&l->net_notifier);
 		if (ret) goto hop;
 	}
 	ret = ib_register_device(&d->ib, "strix_nhi%d", NULL);
 	if (ret) goto notifier;
 	d->registered = true;
-	tb_service_set_drvdata(svc, d);
+	/* The service's driver data is its link; the link names its device. */
+	tb_service_set_drvdata(svc, l);
 	/* Start the poller last: it drives the handshake, so everything it
 	 * touches (service, device, readiness state) must already be live. */
 	d->thread = kthread_run(sn_thread, d, "strix_nhi/%s", dev_name(&svc->dev));
@@ -578,18 +586,20 @@ static int sn_probe(struct tb_service *svc, const struct tb_service_id *id)
 	}
 	return 0;
 notifier:
-	if (netdev) unregister_netdevice_notifier(&d->net_notifier);
+	if (netdev) unregister_netdevice_notifier(&l->net_notifier);
 hop:
-	tb_xdomain_release_in_hopid(xd, d->in_hop);
-	if (d->in_hop2 >= 0) tb_xdomain_release_in_hopid(xd, d->in_hop2);
+	tb_xdomain_release_in_hopid(xd, l->in_hop);
+	if (l->in_hop2 >= 0) tb_xdomain_release_in_hopid(xd, l->in_hop2);
 free:
-	dev_put(d->netdev);
+	dev_put(l->netdev);
 	ib_dealloc_device(&d->ib);
+	kfree(l);
 	return ret;
 }
 static void sn_remove(struct tb_service *svc)
 {
-	struct sn_device *d = tb_service_get_drvdata(svc);
+	struct sn_link *l = tb_service_get_drvdata(svc);
+	struct sn_device *d = l->device;
 	struct tb_xdomain *xd = tb_service_parent(svc);
 	struct tb_property_dir *old;
 	int ret;
@@ -598,7 +608,7 @@ static void sn_remove(struct tb_service *svc)
 	d->dead = true; d->ready.peer_ready = 0;
 	if (d->qp) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
 	mutex_unlock(&d->lock);
-	if (d->netdev) unregister_netdevice_notifier(&d->net_notifier);
+	if (l->netdev) unregister_netdevice_notifier(&l->net_notifier);
 	/* Stop the poller before tearing down the rings it drains. kthread_stop
 	 * must NOT run under d->lock: the thread takes it for its final pass,
 	 * observes d->dead (set above, lock released) and exits on its own. */
@@ -611,7 +621,7 @@ static void sn_remove(struct tb_service *svc)
 	 * ownership. Core-removal callbacks observe its release-published
 	 * cleanup marker immediately. Ordinary unbind retries in this thread,
 	 * never on a workqueue that core teardown might be draining. */
-	while ((ret = sn_rings_stop(d))) {
+	while ((ret = sn_rings_stop(l))) {
 		/* Only EAGAIN is possible after software-CM admission. Never
 		 * turn an unexpected core error into unsafe ownership release. */
 		WARN_ON_ONCE(ret != -EAGAIN);
@@ -627,14 +637,15 @@ static void sn_remove(struct tb_service *svc)
 	tb_property_free_dir(old);
 	while (tb_service_try_native_properties_changed(svc) == -EAGAIN)
 		msleep(1);
-	if (d->out_hop >= 0) tb_xdomain_release_out_hopid(xd, d->out_hop);
-	if (d->out_hop2 >= 0) tb_xdomain_release_out_hopid(xd, d->out_hop2);
-	tb_xdomain_release_in_hopid(xd, d->in_hop);
-	if (d->in_hop2 >= 0) tb_xdomain_release_in_hopid(xd, d->in_hop2);
-	if (d->data_tx_ring) tb_ring_free(d->data_tx_ring);
-	if (d->data_rx_ring) tb_ring_free(d->data_rx_ring);
-	dev_put(d->netdev); /* NULL after NETDEV_UNREGISTER released it */
+	if (l->out_hop >= 0) tb_xdomain_release_out_hopid(xd, l->out_hop);
+	if (l->out_hop2 >= 0) tb_xdomain_release_out_hopid(xd, l->out_hop2);
+	tb_xdomain_release_in_hopid(xd, l->in_hop);
+	if (l->in_hop2 >= 0) tb_xdomain_release_in_hopid(xd, l->in_hop2);
+	if (l->data_tx_ring) tb_ring_free(l->data_tx_ring);
+	if (l->data_rx_ring) tb_ring_free(l->data_rx_ring);
+	dev_put(l->netdev); /* NULL after NETDEV_UNREGISTER released it */
 	ib_dealloc_device(&d->ib);
+	kfree(l);
 }
 /* An active experimental service cannot yet be safely suspended/resumed.
  * Reject system suspend rather than silently leaving active DMA paths. */
@@ -655,7 +666,8 @@ static int sn_suspend(struct device *dev)
  * was not captured: this removes one candidate, it is not a demonstrated fix. */
 static void sn_shutdown(struct tb_service *svc)
 {
-	struct sn_device *d = tb_service_get_drvdata(svc);
+	struct sn_link *l = tb_service_get_drvdata(svc);
+	struct sn_device *d = l->device;
 	int ret, tries = 1000;
 
 	mutex_lock(&d->lock);
@@ -668,7 +680,7 @@ static void sn_shutdown(struct tb_service *svc)
 		kthread_stop(d->thread);
 		d->thread = NULL;
 	}
-	while ((ret = sn_rings_stop(d)) == -EAGAIN && --tries)
+	while ((ret = sn_rings_stop(l)) == -EAGAIN && --tries)
 		msleep(1);
 	/* One line per reboot, so a capture shows the hook ran and how it ended. */
 	dev_info(&svc->dev, "shutdown: poller and rings stopped, path release %d\n", ret);
