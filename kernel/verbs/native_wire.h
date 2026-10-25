@@ -27,11 +27,16 @@ typedef uint64_t sn_u64;
  * descriptors (an SQ PSN of 0 is legal), and striping: a zero-copy SEND or
  * WRITE descriptor's offset may split the message, the bytes from it on
  * travelling as SN_STRIPE frames on the control ring while the rest bursts on
- * the data ring. A QP still in RTR binds too, as a responder (SN_BIND_RTR). A peer speaking a different version is
+ * the data ring. A QP still in RTR binds too, as a responder (SN_BIND_RTR).
+ * Version 4 (docs/RAIL_GROUP.md) numbers every operation's attempts: requests
+ * carry the attempt in ack_sequence, READY and ACK echo it in offset, and an
+ * attempt that supersedes one whose link died names that link's receiver-side
+ * nonce in an 8-byte payload. It adds SN_LINK_HELLO and SN_LINK_DOWN, the
+ * per-link incarnation handshake. A peer speaking a different version is
  * refused at the first frame it sends, rather than forming a session that then
  * fails in the middle of an operation: the two builds no longer agree on what
  * these values mean, and only an exact match is safe. */
-#define SN_VERSION 3U
+#define SN_VERSION 4U
 #define SN_HEADER 112U
 #define SN_FRAME 4096U
 #define SN_PAYLOAD (SN_FRAME - SN_HEADER)
@@ -48,6 +53,11 @@ typedef uint64_t sn_u64;
 /* Aggregate pin budget: gufo's TP2 registers two 144 MiB windows. */
 #define SN_PIN_BYTES (512U * 1024U * 1024U)
 #define SN_PSN_MAX 0xffffffU
+/* v4: attempts of one operation run 1..SN_ATTEMPT_MAX. */
+#define SN_ATTEMPT_MAX SN_PSN_MAX
+/* v4: payload of a superseding attempt's descriptor or READ request: the
+ * receiver-side incarnation nonce of the link the previous attempt died on. */
+#define SN_DEAD_NONCE_BYTES 8U
 
 /* Values and byte offsets are a wire contract, never a C structure layout.
  * Existing values are frozen; a new operation takes the next free value. */
@@ -62,8 +72,13 @@ enum sn_opcode {
 	SN_WRITE_IMM = 17, SN_ZC_WRITE_IMM = 18,
 	/* v3: the framed part of a striped zero-copy operation, placed at its
 	 * offset into the operation the descriptor announced. */
-	SN_STRIPE = 19
+	SN_STRIPE = 19,
+	/* v4: per-link incarnation handshake and the notice that one died. */
+	SN_LINK_HELLO = 20, SN_LINK_DOWN = 21
 };
+/* SN_LINK_DOWN status: a notice, or its acknowledgement. */
+#define SN_LINK_NOTICE	0U
+#define SN_LINK_ACKED	1U
 /* BIND/BIND_ACK total: the sender is still in RTR, a responder only, so its
  * sequence field (its SQ PSN) means nothing yet and is not checked (v3). */
 #define SN_BIND_RTR 0x1U
@@ -186,6 +201,21 @@ static inline int sn_split_valid(const struct sn_header *h)
 {
 	return !h->offset || (!(h->offset & (SN_FRAME - 1)) && h->offset < h->total);
 }
+static inline int sn_attempt_valid(sn_u64 attempt)
+{
+	return attempt >= 1 && attempt <= SN_ATTEMPT_MAX;
+}
+/* A zero-copy descriptor, SN_READ or SN_ZC_READ carries no message bytes; its
+ * only payload is the dead nonce of a superseding attempt (v4). */
+static inline int sn_dead_nonce_valid(const struct sn_header *h)
+{
+	return !h->length || (h->length == SN_DEAD_NONCE_BYTES && h->ack_sequence > 1);
+}
+/* Frames that carry message bytes: payload within [offset, total). */
+static inline int sn_data_bounds_valid(const struct sn_header *h)
+{
+	return h->offset <= h->total && h->length <= h->total - h->offset;
+}
 static inline int sn_header_valid(const struct sn_header *h)
 {
 	/* Staged frames assemble in SN_MESSAGE staging buffers, and a READ's
@@ -193,8 +223,7 @@ static inline int sn_header_valid(const struct sn_header *h)
 	 * bursts may describe more. */
 	int staged = h->total <= SN_MESSAGE;
 
-	if (h->total > SN_MAX_MESSAGE || h->length > SN_PAYLOAD ||
-	    h->offset > h->total || h->length > h->total - h->offset)
+	if (h->total > SN_MAX_MESSAGE || h->length > SN_PAYLOAD)
 		return 0;
 	if (h->imm && h->opcode != SN_WRITE_IMM && h->opcode != SN_ZC_WRITE_IMM)
 		return 0;
@@ -203,10 +232,12 @@ static inline int sn_header_valid(const struct sn_header *h)
 	case SN_READ_REPLY:
 	case SN_WRITE:
 	case SN_WRITE_IMM:
-		if (!staged || !sn_qp_fields_valid(h)) return 0;
+		/* ack_sequence: the attempt (a READ_REPLY's is its READ's). */
+		if (!staged || !sn_qp_fields_valid(h) || !sn_data_bounds_valid(h) ||
+		    !sn_attempt_valid(h->ack_sequence)) return 0;
 		if (!sn_write_opcode(h->opcode) && (h->address || h->rkey))
 			return 0;
-		if (h->status || h->ack_sequence ||
+		if (h->status ||
 		    (h->total && !h->length) ||
 		    (!h->total && (h->length || h->offset)))
 			return 0;
@@ -215,23 +246,23 @@ static inline int sn_header_valid(const struct sn_header *h)
 			return 0;
 		return 1;
 	case SN_READ:
-		return staged && sn_qp_fields_valid(h) && !h->length && !h->offset &&
-		       !h->status && !h->ack_sequence && h->rkey &&
+		return staged && sn_qp_fields_valid(h) && !h->offset && sn_dead_nonce_valid(h) &&
+		       !h->status && sn_attempt_valid(h->ack_sequence) && h->rkey &&
 		       h->address <= ~(sn_u64)0 - h->total;
 	case SN_ZC_SEND:
 		/* Zero-copy SEND burst descriptor: total carries the whole message and
 		 * payload follows as header-less frames on the data ring. The landing
 		 * zone is a receive WQE the responder posted, so address/rkey are
 		 * forbidden here exactly as they are for a staged SN_SEND. */
-		return sn_qp_fields_valid(h) && h->total && !h->length && sn_split_valid(h) &&
-		       !h->address && !h->rkey && !h->status && !h->ack_sequence;
+		return sn_qp_fields_valid(h) && h->total && sn_dead_nonce_valid(h) && sn_split_valid(h) &&
+		       !h->address && !h->rkey && !h->status && sn_attempt_valid(h->ack_sequence);
 	case SN_ZC_WRITE:
 	case SN_ZC_WRITE_IMM:
 		/* Zero-copy WRITE burst descriptor: same header-less data-ring payload,
 		 * but the responder places it in the requester's named remote MR, so
 		 * address/rkey are required exactly as they are for a staged SN_WRITE. */
-		return sn_qp_fields_valid(h) && h->total && !h->length && sn_split_valid(h) &&
-		       h->rkey && !h->status && !h->ack_sequence &&
+		return sn_qp_fields_valid(h) && h->total && sn_dead_nonce_valid(h) && sn_split_valid(h) &&
+		       h->rkey && !h->status && sn_attempt_valid(h->ack_sequence) &&
 		       h->address <= ~(sn_u64)0 - h->total;
 	case SN_STRIPE:
 		/* Framed bytes of a striped operation: sequence names it, total
@@ -240,30 +271,36 @@ static inline int sn_header_valid(const struct sn_header *h)
 		 * The split point is a nonzero frame boundary, so a stripe never sits
 		 * at offset 0 the way a staged SEND's first fragment does. */
 		return sn_qp_fields_valid(h) && h->total && h->length && h->offset >= SN_FRAME &&
-		       !h->address && !h->rkey && !h->status && !h->ack_sequence;
+		       sn_data_bounds_valid(h) && !h->address && !h->rkey && !h->status &&
+		       sn_attempt_valid(h->ack_sequence);
 	case SN_ZC_READ:
 		/* Zero-copy READ request: the responder bursts the reply as header-less
 		 * frames from the named source MR, so address/rkey are required exactly
 		 * as they are for a staged SN_READ. The requester arms its own landing
 		 * zone before sending this, so no SN_ZC_READY follows it. */
-		return staged && sn_qp_fields_valid(h) && h->total && !h->length &&
-		       !h->offset && h->rkey && !h->status && !h->ack_sequence &&
+		return staged && sn_qp_fields_valid(h) && h->total && sn_dead_nonce_valid(h) &&
+		       !h->offset && h->rkey && !h->status && sn_attempt_valid(h->ack_sequence) &&
 		       h->address <= ~(sn_u64)0 - h->total;
 	case SN_ZC_READY:
-		/* ack_sequence carries the burst operation serial. */
-		return sn_qp_fields_valid(h) && !h->total && !h->length && !h->offset &&
+		/* ack_sequence carries the burst operation serial, offset (v4) the
+		 * attempt it answers. */
+		return sn_qp_fields_valid(h) && !h->total && !h->length &&
+		       sn_attempt_valid(h->offset) &&
 		       !h->address && !h->rkey && !h->sequence && !h->status;
 	case SN_ACK:
-		return sn_qp_fields_valid(h) && !h->total && !h->length && !h->offset &&
+		/* offset (v4): the attempt answered; 0 when the reply is a retained
+		 * result that does not depend on the attempt. */
+		return sn_qp_fields_valid(h) && !h->total && !h->length &&
+		       h->offset <= SN_ATTEMPT_MAX &&
 		       !h->address && !h->rkey && !h->sequence && h->status <= SN_STAGED;
 	case SN_READ_PROBE:
 		/* Asks whether the peer completed the READ with this serial: a
 		 * zero-copy READ response is never re-burst, so its READ_ACK can only
 		 * be recovered by asking. total is the message length, as in the
-		 * response header it refers to. */
+		 * response header it refers to; ack_sequence the READ's attempt. */
 		return staged && sn_qp_fields_valid(h) && h->total && !h->length &&
 		       !h->offset && !h->address && !h->rkey && !h->status &&
-		       !h->ack_sequence;
+		       sn_attempt_valid(h->ack_sequence);
 	case SN_READ_ACK:
 		return sn_qp_fields_valid(h) && !h->total && !h->length && !h->offset &&
 		       !h->address && !h->rkey && !h->sequence && !h->status;
@@ -298,6 +335,22 @@ static inline int sn_header_valid(const struct sn_header *h)
 		       h->sequence <= SN_PSN_MAX && h->ack_sequence <= SN_PSN_MAX &&
 		       !(h->total & ~SN_BIND_RTR) && !h->offset && !h->length && !h->address &&
 		       !h->rkey && !h->status;
+	case SN_LINK_HELLO:
+		/* v4: sequence/ack_sequence the sender's host instance token (128
+		 * bits, nonzero), src_epoch its incarnation nonce N for this link,
+		 * dst_epoch the peer nonce it has recorded (0 until known), total its
+		 * capabilities for this link. Nothing QP-scoped. */
+		return h->src_epoch && (h->sequence || h->ack_sequence) &&
+		       !(h->total & ~SN_CAPS_KNOWN) &&
+		       !h->src_qpn && !h->dst_qpn && !h->src_generation && !h->dst_generation &&
+		       !h->offset && !h->length && !h->address && !h->rkey && !h->status;
+	case SN_LINK_DOWN:
+		/* v4: the dead pairing as the sender saw it (its N, its recorded P),
+		 * its token, and whether this is the notice or its acknowledgement. */
+		return h->src_epoch && h->dst_epoch && (h->sequence || h->ack_sequence) &&
+		       h->status <= SN_LINK_ACKED && !h->total &&
+		       !h->src_qpn && !h->dst_qpn && !h->src_generation && !h->dst_generation &&
+		       !h->offset && !h->length && !h->address && !h->rkey;
 	default:
 		return 0;
 	}

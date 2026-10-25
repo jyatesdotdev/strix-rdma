@@ -70,6 +70,7 @@ struct sn_qp {
 	bool zc_read_armed, zc_held, zc_read_staged, response_fallback, zc_read_fault;
 	bool zc_read_reply_ready;
 	bool send_staged, zc_op;
+	u32 attempt;
 	u32 stripe_point, stripe_offset, rx_stripe_point, rx_stripe_received;
 	struct sn_mr *rx_stripe_mr;
 	u64 rx_stripe_address;
@@ -516,12 +517,28 @@ static void test_gating_window(void)
 	release(a); release(b);
 	puts("ok 4 - no TX before activated readiness; bidirectional four by 2 MiB queue progress");
 }
+/* v4: a scripted request without an attempt is attempt 1, and a scripted
+ * READY answers attempt 1 (tests that exercise attempts set them). */
+static void v4_attempt(struct sn_header *h)
+{
+	switch (h->opcode) {
+	case SN_SEND: case SN_WRITE: case SN_WRITE_IMM: case SN_READ_REPLY: case SN_READ:
+	case SN_ZC_SEND: case SN_ZC_WRITE: case SN_ZC_WRITE_IMM: case SN_ZC_READ:
+	case SN_STRIPE: case SN_READ_PROBE:
+		if (!h->ack_sequence) h->ack_sequence = 1;
+		break;
+	case SN_ZC_READY:
+		if (!h->offset) h->offset = 1;
+		break;
+	}
+}
 /* Peer-scripted frames for the QP created by endpoint(10, 20, ...). */
 static void inject(struct sn_device *to, struct sn_header h, const u8 *payload)
 {
 	u8 frame[SN_FRAME];
 	h.src_qpn = 20; h.dst_qpn = 10; h.src_generation = 20; h.dst_generation = 10;
 	h.src_epoch = 20; h.dst_epoch = 10;
+	v4_attempt(&h);
 	if (h.length) memcpy(frame + SN_HEADER, payload, h.length);
 	assert(!sn_encode(frame, sizeof(frame), &h));
 	sn_engine_receive(to, frame, SN_HEADER + h.length);
@@ -562,6 +579,7 @@ static void test_control_overflow(void)
 static void raw_inject(struct sn_device *to, struct sn_header h)
 {
 	u8 frame[SN_FRAME];
+	v4_attempt(&h);
 	assert(!sn_encode(frame, sizeof(frame), &h));
 	sn_engine_receive(to, frame, SN_HEADER);
 }
@@ -748,7 +766,7 @@ static void test_zc_write(void)
 	desc = &a->packets[(a->head + a->count - 1) % SN_RING_SIZE];
 	assert(!sn_decode(&got, desc->data, desc->bytes));
 	assert(got.opcode == SN_ZC_WRITE && got.total == SN_MESSAGE && got.sequence == 100 &&
-	       !got.length && !got.offset && !got.status && !got.ack_sequence &&
+	       !got.length && !got.offset && !got.status && got.ack_sequence == 1 &&
 	       got.rkey == 2 && got.address == a->mr[1].base);
 	for (i = 0; i < 1000 && !a->sends; i++) step(a, b, NULL, NULL);
 	assert(a->sends == 1 && !b->recvs && !a->errors && !b->errors);
@@ -848,7 +866,7 @@ static void test_zc_read(void)
 	desc = &a->packets[(a->head + a->count - 1) % SN_RING_SIZE];
 	assert(!sn_decode(&got, desc->data, desc->bytes));
 	assert(got.opcode == SN_ZC_READ && got.total == SN_MESSAGE && got.sequence == 100 &&
-	       !got.length && !got.offset && !got.status && !got.ack_sequence &&
+	       !got.length && !got.offset && !got.status && got.ack_sequence == 1 &&
 	       got.rkey == 2 && got.address == b->mr[1].base);
 	for (i = 0; i < 1000 && !a->sends; i++) step(a, b, NULL, NULL);
 	assert(a->sends == 1 && !a->recvs && !b->recvs && !a->errors && !b->errors);
@@ -1284,11 +1302,13 @@ static void test_zc_burst_inflight_overlap(void)
 	release(a); release(b);
 	puts("ok 26 - in-flight burst frames survive an ACK timeout: the probe defers until the ring drains, no second burst");
 }
-static void inject_header(struct sn_device *to, const struct sn_header *h)
+static void inject_header(struct sn_device *to, const struct sn_header *in)
 {
 	u8 buf[SN_FRAME];
+	struct sn_header h = *in;
 
-	assert(!sn_encode(buf, sizeof(buf), h));
+	v4_attempt(&h);
+	assert(!sn_encode(buf, sizeof(buf), &h));
 	sn_engine_receive(to, buf, SN_HEADER);
 }
 /* A zero-copy READ times out while its reply is still queued in the responder's
@@ -2078,7 +2098,7 @@ static void test_striping_violations(void)
 	a = zc_pair(&b);
 	h = sn_out_header(a->qp, SN_STRIPE);
 	h.sequence = a->qp->next_sequence; h.total = 2 * SN_FRAME; h.offset = SN_FRAME;
-	h.length = 64;
+	h.length = 64; h.ack_sequence = 1;
 	memset(buf + SN_HEADER, 0, 64);
 	assert(!sn_encode(buf, sizeof(buf), &h));
 	sn_engine_receive(b, buf, SN_HEADER + 64);
@@ -2179,9 +2199,58 @@ static void test_rtr_responder(void)
 	release(a); release(b);
 	puts("ok 51 - a QP in RTR pairs as a responder and serves WRITE and READ; a mismatched RQ PSN still never pairs");
 }
+/* v4: attempts. A reply answering another attempt cannot steer this one, a
+ * fragment of another attempt cannot append to this one's bytes, and every
+ * reply echoes the attempt it answers. */
+static void test_v4_attempts(void)
+{
+	struct sn_device *b, *a = zc_pair(&b);
+	struct sn_header h;
+	u8 bytes[64];
+	unsigned int i;
+
+	receive(b, SN_MESSAGE); post(a, SN_SEND, SN_MESSAGE);	/* zero-copy: above 1 MiB */
+	sn_engine_progress(a);
+	assert(a->qp->zc_state == SN_ZC_WAIT && a->qp->attempt == 1);
+	a->count = 0;
+	memset(&h, 0, sizeof(h));
+	h.opcode = SN_ZC_READY; h.ack_sequence = a->qp->next_sequence; h.offset = 2;
+	inject(a, h, NULL);
+	assert(a->qp->zc_state == SN_ZC_WAIT);			/* another attempt's READY */
+	h.opcode = SN_ACK; h.status = SN_RNR; inject(a, h, NULL);
+	assert(!a->qp->rnr_wait && a->qp->zc_state == SN_ZC_WAIT);
+	h.status = SN_STAGED; inject(a, h, NULL);
+	assert(!a->qp->send_staged && a->qp->zc_state == SN_ZC_WAIT);
+	h.opcode = SN_ZC_READY; h.status = SN_OK; h.offset = 1; inject(a, h, NULL);
+	assert(a->qp->zc_state == SN_ZC_SENDING && !a->errors);
+	release(a); release(b);
+
+	/* Receiver: a staged SEND assembling as attempt 1 ignores attempt 2. */
+	a = endpoint(10, 20, 100, 200);
+	receive(a, sizeof(bytes));
+	for (i = 0; i < sizeof(bytes); i++) bytes[i] = (u8)(i * 7 + 1);
+	memset(&h, 0, sizeof(h));
+	h.opcode = SN_SEND; h.sequence = 200; h.total = sizeof(bytes); h.length = 32;
+	h.ack_sequence = 1; inject(a, h, bytes);
+	assert(a->qp->receive.active && a->qp->receive.received == 32);
+	h.offset = 32; h.ack_sequence = 2; inject(a, h, bytes + 32);
+	assert(a->qp->receive.received == 32 && !a->recvs && !a->errors);
+	h.ack_sequence = 1; inject(a, h, bytes + 32);
+	assert(a->recvs == 1 && !a->errors && !memcmp(a->mr[1].data, bytes, sizeof(bytes)));
+	/* Its ACK names attempt 1. */
+	for (i = 0; i < a->control_count; i++) {
+		struct sn_header *c = &a->control[(a->control_head + i) % ARRAY_SIZE(a->control)];
+
+		if (c->opcode == SN_ACK && c->ack_sequence == 200) break;
+	}
+	assert(i < a->control_count);
+	assert(a->control[(a->control_head + i) % ARRAY_SIZE(a->control)].offset == 1);
+	release(a);
+	puts("ok 52 - v4 attempts: READY, RNR and STAGED for another attempt are ignored; a fragment of another attempt never appends; replies echo the attempt");
+}
 int main(void)
 {
-	puts("1..51");
+	puts("1..52");
 	test_send(); test_write_read(); test_failures(); test_gating_window();
 	test_control_overflow(); test_handshake();
 	test_zc(); test_zc_rnr(); test_zc_retry_ready(); test_zc_retry_burst();
@@ -2213,6 +2282,7 @@ int main(void)
 	test_queue_depth(); test_rnr_unlimited(); test_zc_threshold();
 	test_striping(); test_striping_recovery(); test_striping_violations();
 	test_striping_both_ways(); test_rtr_responder();
+	test_v4_attempts();
 	assert(!warnings);
 	return 0;
 }

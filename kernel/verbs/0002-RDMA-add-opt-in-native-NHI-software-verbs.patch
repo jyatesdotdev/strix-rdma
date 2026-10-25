@@ -55,7 +55,7 @@ diff --git a/drivers/infiniband/hw/strix_nhi/native_wire.h b/drivers/infiniband/
 new file mode 100644
 --- /dev/null
 +++ b/drivers/infiniband/hw/strix_nhi/native_wire.h
-@@ -0,0 +1,389 @@
+@@ -0,0 +1,442 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef STRIX_NHI_NATIVE_WIRE_H
 +#define STRIX_NHI_NATIVE_WIRE_H
@@ -85,11 +85,16 @@ new file mode 100644
 + * descriptors (an SQ PSN of 0 is legal), and striping: a zero-copy SEND or
 + * WRITE descriptor's offset may split the message, the bytes from it on
 + * travelling as SN_STRIPE frames on the control ring while the rest bursts on
-+ * the data ring. A QP still in RTR binds too, as a responder (SN_BIND_RTR). A peer speaking a different version is
++ * the data ring. A QP still in RTR binds too, as a responder (SN_BIND_RTR).
++ * Version 4 (docs/RAIL_GROUP.md) numbers every operation's attempts: requests
++ * carry the attempt in ack_sequence, READY and ACK echo it in offset, and an
++ * attempt that supersedes one whose link died names that link's receiver-side
++ * nonce in an 8-byte payload. It adds SN_LINK_HELLO and SN_LINK_DOWN, the
++ * per-link incarnation handshake. A peer speaking a different version is
 + * refused at the first frame it sends, rather than forming a session that then
 + * fails in the middle of an operation: the two builds no longer agree on what
 + * these values mean, and only an exact match is safe. */
-+#define SN_VERSION 3U
++#define SN_VERSION 4U
 +#define SN_HEADER 112U
 +#define SN_FRAME 4096U
 +#define SN_PAYLOAD (SN_FRAME - SN_HEADER)
@@ -106,6 +111,11 @@ new file mode 100644
 +/* Aggregate pin budget: gufo's TP2 registers two 144 MiB windows. */
 +#define SN_PIN_BYTES (512U * 1024U * 1024U)
 +#define SN_PSN_MAX 0xffffffU
++/* v4: attempts of one operation run 1..SN_ATTEMPT_MAX. */
++#define SN_ATTEMPT_MAX SN_PSN_MAX
++/* v4: payload of a superseding attempt's descriptor or READ request: the
++ * receiver-side incarnation nonce of the link the previous attempt died on. */
++#define SN_DEAD_NONCE_BYTES 8U
 +
 +/* Values and byte offsets are a wire contract, never a C structure layout.
 + * Existing values are frozen; a new operation takes the next free value. */
@@ -120,8 +130,13 @@ new file mode 100644
 +	SN_WRITE_IMM = 17, SN_ZC_WRITE_IMM = 18,
 +	/* v3: the framed part of a striped zero-copy operation, placed at its
 +	 * offset into the operation the descriptor announced. */
-+	SN_STRIPE = 19
++	SN_STRIPE = 19,
++	/* v4: per-link incarnation handshake and the notice that one died. */
++	SN_LINK_HELLO = 20, SN_LINK_DOWN = 21
 +};
++/* SN_LINK_DOWN status: a notice, or its acknowledgement. */
++#define SN_LINK_NOTICE	0U
++#define SN_LINK_ACKED	1U
 +/* BIND/BIND_ACK total: the sender is still in RTR, a responder only, so its
 + * sequence field (its SQ PSN) means nothing yet and is not checked (v3). */
 +#define SN_BIND_RTR 0x1U
@@ -244,6 +259,21 @@ new file mode 100644
 +{
 +	return !h->offset || (!(h->offset & (SN_FRAME - 1)) && h->offset < h->total);
 +}
++static inline int sn_attempt_valid(sn_u64 attempt)
++{
++	return attempt >= 1 && attempt <= SN_ATTEMPT_MAX;
++}
++/* A zero-copy descriptor, SN_READ or SN_ZC_READ carries no message bytes; its
++ * only payload is the dead nonce of a superseding attempt (v4). */
++static inline int sn_dead_nonce_valid(const struct sn_header *h)
++{
++	return !h->length || (h->length == SN_DEAD_NONCE_BYTES && h->ack_sequence > 1);
++}
++/* Frames that carry message bytes: payload within [offset, total). */
++static inline int sn_data_bounds_valid(const struct sn_header *h)
++{
++	return h->offset <= h->total && h->length <= h->total - h->offset;
++}
 +static inline int sn_header_valid(const struct sn_header *h)
 +{
 +	/* Staged frames assemble in SN_MESSAGE staging buffers, and a READ's
@@ -251,8 +281,7 @@ new file mode 100644
 +	 * bursts may describe more. */
 +	int staged = h->total <= SN_MESSAGE;
 +
-+	if (h->total > SN_MAX_MESSAGE || h->length > SN_PAYLOAD ||
-+	    h->offset > h->total || h->length > h->total - h->offset)
++	if (h->total > SN_MAX_MESSAGE || h->length > SN_PAYLOAD)
 +		return 0;
 +	if (h->imm && h->opcode != SN_WRITE_IMM && h->opcode != SN_ZC_WRITE_IMM)
 +		return 0;
@@ -261,10 +290,12 @@ new file mode 100644
 +	case SN_READ_REPLY:
 +	case SN_WRITE:
 +	case SN_WRITE_IMM:
-+		if (!staged || !sn_qp_fields_valid(h)) return 0;
++		/* ack_sequence: the attempt (a READ_REPLY's is its READ's). */
++		if (!staged || !sn_qp_fields_valid(h) || !sn_data_bounds_valid(h) ||
++		    !sn_attempt_valid(h->ack_sequence)) return 0;
 +		if (!sn_write_opcode(h->opcode) && (h->address || h->rkey))
 +			return 0;
-+		if (h->status || h->ack_sequence ||
++		if (h->status ||
 +		    (h->total && !h->length) ||
 +		    (!h->total && (h->length || h->offset)))
 +			return 0;
@@ -273,23 +304,23 @@ new file mode 100644
 +			return 0;
 +		return 1;
 +	case SN_READ:
-+		return staged && sn_qp_fields_valid(h) && !h->length && !h->offset &&
-+		       !h->status && !h->ack_sequence && h->rkey &&
++		return staged && sn_qp_fields_valid(h) && !h->offset && sn_dead_nonce_valid(h) &&
++		       !h->status && sn_attempt_valid(h->ack_sequence) && h->rkey &&
 +		       h->address <= ~(sn_u64)0 - h->total;
 +	case SN_ZC_SEND:
 +		/* Zero-copy SEND burst descriptor: total carries the whole message and
 +		 * payload follows as header-less frames on the data ring. The landing
 +		 * zone is a receive WQE the responder posted, so address/rkey are
 +		 * forbidden here exactly as they are for a staged SN_SEND. */
-+		return sn_qp_fields_valid(h) && h->total && !h->length && sn_split_valid(h) &&
-+		       !h->address && !h->rkey && !h->status && !h->ack_sequence;
++		return sn_qp_fields_valid(h) && h->total && sn_dead_nonce_valid(h) && sn_split_valid(h) &&
++		       !h->address && !h->rkey && !h->status && sn_attempt_valid(h->ack_sequence);
 +	case SN_ZC_WRITE:
 +	case SN_ZC_WRITE_IMM:
 +		/* Zero-copy WRITE burst descriptor: same header-less data-ring payload,
 +		 * but the responder places it in the requester's named remote MR, so
 +		 * address/rkey are required exactly as they are for a staged SN_WRITE. */
-+		return sn_qp_fields_valid(h) && h->total && !h->length && sn_split_valid(h) &&
-+		       h->rkey && !h->status && !h->ack_sequence &&
++		return sn_qp_fields_valid(h) && h->total && sn_dead_nonce_valid(h) && sn_split_valid(h) &&
++		       h->rkey && !h->status && sn_attempt_valid(h->ack_sequence) &&
 +		       h->address <= ~(sn_u64)0 - h->total;
 +	case SN_STRIPE:
 +		/* Framed bytes of a striped operation: sequence names it, total
@@ -298,30 +329,36 @@ new file mode 100644
 +		 * The split point is a nonzero frame boundary, so a stripe never sits
 +		 * at offset 0 the way a staged SEND's first fragment does. */
 +		return sn_qp_fields_valid(h) && h->total && h->length && h->offset >= SN_FRAME &&
-+		       !h->address && !h->rkey && !h->status && !h->ack_sequence;
++		       sn_data_bounds_valid(h) && !h->address && !h->rkey && !h->status &&
++		       sn_attempt_valid(h->ack_sequence);
 +	case SN_ZC_READ:
 +		/* Zero-copy READ request: the responder bursts the reply as header-less
 +		 * frames from the named source MR, so address/rkey are required exactly
 +		 * as they are for a staged SN_READ. The requester arms its own landing
 +		 * zone before sending this, so no SN_ZC_READY follows it. */
-+		return staged && sn_qp_fields_valid(h) && h->total && !h->length &&
-+		       !h->offset && h->rkey && !h->status && !h->ack_sequence &&
++		return staged && sn_qp_fields_valid(h) && h->total && sn_dead_nonce_valid(h) &&
++		       !h->offset && h->rkey && !h->status && sn_attempt_valid(h->ack_sequence) &&
 +		       h->address <= ~(sn_u64)0 - h->total;
 +	case SN_ZC_READY:
-+		/* ack_sequence carries the burst operation serial. */
-+		return sn_qp_fields_valid(h) && !h->total && !h->length && !h->offset &&
++		/* ack_sequence carries the burst operation serial, offset (v4) the
++		 * attempt it answers. */
++		return sn_qp_fields_valid(h) && !h->total && !h->length &&
++		       sn_attempt_valid(h->offset) &&
 +		       !h->address && !h->rkey && !h->sequence && !h->status;
 +	case SN_ACK:
-+		return sn_qp_fields_valid(h) && !h->total && !h->length && !h->offset &&
++		/* offset (v4): the attempt answered; 0 when the reply is a retained
++		 * result that does not depend on the attempt. */
++		return sn_qp_fields_valid(h) && !h->total && !h->length &&
++		       h->offset <= SN_ATTEMPT_MAX &&
 +		       !h->address && !h->rkey && !h->sequence && h->status <= SN_STAGED;
 +	case SN_READ_PROBE:
 +		/* Asks whether the peer completed the READ with this serial: a
 +		 * zero-copy READ response is never re-burst, so its READ_ACK can only
 +		 * be recovered by asking. total is the message length, as in the
-+		 * response header it refers to. */
++		 * response header it refers to; ack_sequence the READ's attempt. */
 +		return staged && sn_qp_fields_valid(h) && h->total && !h->length &&
 +		       !h->offset && !h->address && !h->rkey && !h->status &&
-+		       !h->ack_sequence;
++		       sn_attempt_valid(h->ack_sequence);
 +	case SN_READ_ACK:
 +		return sn_qp_fields_valid(h) && !h->total && !h->length && !h->offset &&
 +		       !h->address && !h->rkey && !h->sequence && !h->status;
@@ -356,6 +393,22 @@ new file mode 100644
 +		       h->sequence <= SN_PSN_MAX && h->ack_sequence <= SN_PSN_MAX &&
 +		       !(h->total & ~SN_BIND_RTR) && !h->offset && !h->length && !h->address &&
 +		       !h->rkey && !h->status;
++	case SN_LINK_HELLO:
++		/* v4: sequence/ack_sequence the sender's host instance token (128
++		 * bits, nonzero), src_epoch its incarnation nonce N for this link,
++		 * dst_epoch the peer nonce it has recorded (0 until known), total its
++		 * capabilities for this link. Nothing QP-scoped. */
++		return h->src_epoch && (h->sequence || h->ack_sequence) &&
++		       !(h->total & ~SN_CAPS_KNOWN) &&
++		       !h->src_qpn && !h->dst_qpn && !h->src_generation && !h->dst_generation &&
++		       !h->offset && !h->length && !h->address && !h->rkey && !h->status;
++	case SN_LINK_DOWN:
++		/* v4: the dead pairing as the sender saw it (its N, its recorded P),
++		 * its token, and whether this is the notice or its acknowledgement. */
++		return h->src_epoch && h->dst_epoch && (h->sequence || h->ack_sequence) &&
++		       h->status <= SN_LINK_ACKED && !h->total &&
++		       !h->src_qpn && !h->dst_qpn && !h->src_generation && !h->dst_generation &&
++		       !h->offset && !h->length && !h->address && !h->rkey;
 +	default:
 +		return 0;
 +	}
@@ -574,7 +627,7 @@ diff --git a/drivers/infiniband/hw/strix_nhi/strix_nhi.h b/drivers/infiniband/hw
 new file mode 100644
 --- /dev/null
 +++ b/drivers/infiniband/hw/strix_nhi/strix_nhi.h
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,441 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef STRIX_NHI_H
 +#define STRIX_NHI_H
@@ -736,6 +789,9 @@ new file mode 100644
 +	 * it stood when the operation started, so a zc_threshold change cannot
 +	 * move an operation between paths half way through. */
 +	bool zc_op;
++	/* v4: the active SQ operation's attempt, from 1; requests carry it and
++	 * READY/RNR/STAGED answering another attempt are ignored. */
++	u32 attempt;
 +	/* Striping (stripe_percent), sender: the split point of the active SQ
 +	 * operation (0 when not striped) and the next framed byte to send. */
 +	u32 stripe_point, stripe_offset;
@@ -3442,7 +3498,7 @@ diff --git a/drivers/infiniband/hw/strix_nhi/protocol.c b/drivers/infiniband/hw/
 new file mode 100644
 --- /dev/null
 +++ b/drivers/infiniband/hw/strix_nhi/protocol.c
-@@ -0,0 +1,1417 @@
+@@ -0,0 +1,1448 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include "strix_nhi.h"
 +
@@ -3682,6 +3738,7 @@ new file mode 100644
 +			return -EFAULT;
 +		h = sn_out_header(q, SN_STRIPE);
 +		h.sequence = q->next_sequence; h.total = w->length;
++		h.ack_sequence = q->attempt;
 +		h.offset = q->stripe_offset;
 +		h.length = min_t(u32, w->length - q->stripe_offset, SN_PAYLOAD);
 +		ret = sn_ring_send(d, &h, src, false);
@@ -3694,7 +3751,7 @@ new file mode 100644
 +}
 +/* Returns nonzero after a full control queue failed the QP; the flush has
 + * already retired every SQ/RQ WQE, so callers must not touch them again. */
-+static int sn_ack(struct sn_qp *q, u32 opcode, u64 sequence, u32 status)
++static int sn_ack(struct sn_qp *q, u32 opcode, u64 sequence, u32 status, u64 attempt)
 +{
 +	struct sn_device *d = sn_dev(q->ib.device);
 +	struct sn_header h = sn_out_header(q, opcode);
@@ -3711,6 +3768,8 @@ new file mode 100644
 +		}
 +	}
 +	h.ack_sequence = sequence; h.status = status;
++	/* v4: READY and ACK echo the attempt they answer; READ_ACK has none. */
++	if (opcode != SN_READ_ACK) h.offset = (u32)attempt;
 +	for (i = 0; i < d->control_count; i++) {
 +		struct sn_header *old = &d->control[(d->control_head + i) % ARRAY_SIZE(d->control)];
 +		if (old->opcode == opcode && old->ack_sequence == sequence) {
@@ -3739,7 +3798,7 @@ new file mode 100644
 +	q->zc_send_fault = 0; q->zc_ready_held = false; q->send_staged = false;
 +	q->zc_tx_moved_ns = q->zc_rx_moved_ns = 0;
 +	q->zc_tx_stall_noted = q->zc_rx_stall_noted = false;
-+	q->stripe_point = q->stripe_offset = 0;
++	q->stripe_point = q->stripe_offset = 0; q->attempt = 0;
 +	q->rx_stripe_point = q->rx_stripe_received = 0;
 +	q->rx_stripe_mr = NULL; q->rx_stripe_address = 0; q->rx_zc_landed = false;
 +	memset(&q->receive, 0, sizeof(q->receive));
@@ -3829,7 +3888,7 @@ new file mode 100644
 +{
 +	if (!q->have_last_read || h->sequence > q->last_read)
 +		return;
-+	sn_ack(q, SN_READ_ACK, h->sequence, SN_OK);
++	sn_ack(q, SN_READ_ACK, h->sequence, SN_OK, 0);
 +}
 +static void sn_receive_ack(struct sn_qp *q, const struct sn_header *h)
 +{
@@ -3841,6 +3900,9 @@ new file mode 100644
 +		return;
 +	}
 +	if (!q->active || !q->sq_count || h->ack_sequence != q->next_sequence)
++		return;
++	/* RNR and STAGED steer this attempt; one answering another is stale. */
++	if ((h->status == SN_RNR || h->status == SN_STAGED) && h->offset != q->attempt)
 +		return;
 +	if (h->status == SN_RNR) {
 +		u32 opcode = q->sq[q->sq_head].opcode;
@@ -3882,7 +3944,7 @@ new file mode 100644
 +	sn_dev(q->ib.device)->read_bytes += w->length;
 +	q->last_read = q->next_sequence; q->last_read_length = w->length;
 +	q->have_last_read = true;
-+	if (sn_ack(q, SN_READ_ACK, q->next_sequence, SN_OK)) return;
++	if (sn_ack(q, SN_READ_ACK, q->next_sequence, SN_OK, 0)) return;
 +	sn_send_complete(q);
 +}
 +static void sn_receive_read_reply(struct sn_qp *q, const struct sn_header *h, const u8 *payload)
@@ -3891,10 +3953,11 @@ new file mode 100644
 +	enum sn_fragment_result result;
 +
 +	if (q->have_last_read && h->sequence == q->last_read && h->total == q->last_read_length) {
-+		sn_ack(q, SN_READ_ACK, h->sequence, SN_OK);
++		sn_ack(q, SN_READ_ACK, h->sequence, SN_OK, 0);
 +		return;
 +	}
-+	if (!q->active || !q->sq_count || h->sequence != q->next_sequence) return;
++	if (!q->active || !q->sq_count || h->sequence != q->next_sequence ||
++	    h->ack_sequence != q->attempt) return;
 +	w = &q->sq[q->sq_head];
 +	if (w->opcode != SN_READ || h->total != w->length) {
 +		sn_qp_error(q, IB_WC_REM_INV_REQ_ERR); return;
@@ -3922,7 +3985,7 @@ new file mode 100644
 +	/* Retain the rejection, just like placement, so retry cannot change it. */
 +	if (!q->receive.active) sn_fragment_commit(&q->receive, h);
 +	sn_operation_commit(&q->receive, status);
-+	sn_ack(q, SN_ACK, h->sequence, status);
++	sn_ack(q, SN_ACK, h->sequence, status, h->ack_sequence);
 +	sn_mr_put(q->remote_mr); q->remote_mr = NULL;
 +}
 +/* A duplicate READ request means the requester never saw the response, so burst
@@ -3966,7 +4029,7 @@ new file mode 100644
 +	if (!q->remote_mr) {
 +		/* The source is gone. Reachable only when an ACK already completed the
 +		 * operation, so the requester is not waiting for a burst. */
-+		sn_ack(q, SN_ACK, h->sequence, SN_OK);
++		sn_ack(q, SN_ACK, h->sequence, SN_OK, h->ack_sequence);
 +		return;
 +	}
 +	/* A duplicate descriptor means the requester timed out and reset its landing
@@ -4013,14 +4076,14 @@ new file mode 100644
 +
 +	if (q->receive.have_replay && h->sequence == q->receive.replay.sequence) {
 +		if (!sn_same_operation(&q->receive.replay, h)) {
-+			sn_ack(q, SN_ACK, h->sequence, SN_PROTOCOL);
++			sn_ack(q, SN_ACK, h->sequence, SN_PROTOCOL, h->ack_sequence);
 +			sn_qp_error(q, IB_WC_REM_INV_REQ_ERR); return;
 +		}
 +		if (h->opcode == SN_ZC_READ && q->receive.replay_status == SN_OK) {
 +			sn_read_response_rearm(d, q, h);
 +			return;
 +		}
-+		sn_ack(q, SN_ACK, h->sequence, q->receive.replay_status);
++		sn_ack(q, SN_ACK, h->sequence, q->receive.replay_status, h->ack_sequence);
 +		return;
 +	}
 +	if (h->sequence != q->receive.expected) {
@@ -4030,6 +4093,10 @@ new file mode 100644
 +		 * exhausts its retries. Count both so the two are distinguishable. */
 +		if (h->sequence > q->receive.expected) d->zc_seq_ahead++;
 +		else d->zc_seq_stale++;
++		return;
++	}
++	if (q->receive.active && h->ack_sequence != q->receive.operation.ack_sequence) {
++		/* Another attempt of the active operation: stale (v4). */
 +		return;
 +	}
 +	if (q->receive.active) {
@@ -4044,14 +4111,14 @@ new file mode 100644
 +		 * completes on its own, and the ACK goes out when it does. */
 +		if (!sn_same_operation(&q->receive.operation, h) ||
 +		    h->offset != q->rx_stripe_point || (!q->zc_expect && !q->rx_zc_landed)) {
-+			sn_ack(q, SN_ACK, h->sequence, SN_PROTOCOL);
++			sn_ack(q, SN_ACK, h->sequence, SN_PROTOCOL, h->ack_sequence);
 +			sn_qp_error(q, IB_WC_REM_INV_REQ_ERR); return;
 +		}
 +		d->zc_desc_dup++;
 +		/* A striped operation whose burst has landed is only waiting for
 +		 * framed bytes still on the control ring; its ACK follows them. */
 +		if (q->zc_expect && !q->zc_received)
-+			sn_ack(q, SN_ZC_READY, h->sequence, 0);
++			sn_ack(q, SN_ZC_READY, h->sequence, 0, h->ack_sequence);
 +		return;
 +	}
 +	if (q->zc_expect && h->opcode != SN_ZC_READ) {
@@ -4108,7 +4175,7 @@ new file mode 100644
 +		 * make us post unaligned burst pages. Rejection keeps the retained
 +		 * status, exactly like the staged WRITE path. */
 +		if (h->opcode == SN_ZC_WRITE_IMM && !q->rq_count) {
-+			d->rnr_sent++; sn_ack(q, SN_ACK, h->sequence, SN_RNR); return;
++			d->rnr_sent++; sn_ack(q, SN_ACK, h->sequence, SN_RNR, h->ack_sequence); return;
 +		}
 +		if (!(q->attr.qp_access_flags & IB_ACCESS_REMOTE_WRITE) ||
 +		    (h->address & (SN_FRAME - 1))) {
@@ -4122,7 +4189,7 @@ new file mode 100644
 +		q->remote_mr = target;
 +		target_address = h->address;
 +	} else {
-+		if (!q->rq_count) { d->rnr_sent++; sn_ack(q, SN_ACK, h->sequence, SN_RNR); return; }
++		if (!q->rq_count) { d->rnr_sent++; sn_ack(q, SN_ACK, h->sequence, SN_RNR, h->ack_sequence); return; }
 +		w = &q->rq[q->rq_head];
 +		if (w->address & (SN_FRAME - 1) && h->total <= w->length) {
 +			/* Legal in verbs, but header-less frames cannot land in a receive
@@ -4131,7 +4198,7 @@ new file mode 100644
 +			 * the staged path; nothing is committed and the receive stays
 +			 * posted for it. A repeated descriptor is refused again. */
 +			d->zc_send_refused++;
-+			sn_ack(q, SN_ACK, h->sequence, SN_STAGED);
++			sn_ack(q, SN_ACK, h->sequence, SN_STAGED, h->ack_sequence);
 +			return;
 +		}
 +		if (h->total > w->length) {
@@ -4158,12 +4225,13 @@ new file mode 100644
 +		q->receive.active = 0; q->zc_expect = false;
 +		sn_qp_error(q, IB_WC_GENERAL_ERR); return;
 +	}
-+	sn_ack(q, SN_ZC_READY, h->sequence, 0);
++	sn_ack(q, SN_ZC_READY, h->sequence, 0, h->ack_sequence);
 +}
 +/* Sender: the receiver posted its MR pages; the burst may start. */
 +static void sn_receive_zc_ready(struct sn_qp *q, const struct sn_header *h)
 +{
-+	if (q->zc_state != SN_ZC_WAIT || h->ack_sequence != q->next_sequence) return;
++	if (q->zc_state != SN_ZC_WAIT || h->ack_sequence != q->next_sequence ||
++	    h->offset != q->attempt) return;
 +	if (q->zc_send_fault) {
 +		/* zc_send_fault: this READY is lost, or held and applied right after
 +		 * the descriptor retransmit (the late case). */
@@ -4235,7 +4303,7 @@ new file mode 100644
 +		 * behind it can both be answered from here. */
 +		q->last_read = q->next_sequence; q->last_read_length = q->zc_total;
 +		q->have_last_read = true;
-+		if (sn_ack(q, SN_READ_ACK, q->next_sequence, SN_OK)) return;
++		if (sn_ack(q, SN_READ_ACK, q->next_sequence, SN_OK, 0)) return;
 +		sn_send_complete(q);
 +		return;
 +	}
@@ -4280,7 +4348,7 @@ new file mode 100644
 +	}
 +	d->zc_bursts++;
 +	sn_operation_commit(&q->receive, SN_OK);
-+	sn_ack(q, SN_ACK, q->receive.replay.sequence, SN_OK);
++	sn_ack(q, SN_ACK, q->receive.replay.sequence, SN_OK, q->receive.replay.ack_sequence);
 +}
 +/* Framed bytes of the inbound striped operation. The control ring is lossless
 + * and in order, and a sender frames each operation once, after the READY that
@@ -4291,10 +4359,14 @@ new file mode 100644
 +	struct sn_device *d = sn_dev(q->ib.device);
 +	const struct sn_header *op = &q->receive.operation;
 +
++	/* A stripe of another attempt of this operation is stale, not a violation. */
++	if (q->receive.active && h->sequence == op->sequence &&
++	    h->ack_sequence != op->ack_sequence)
++		return;
 +	if (!q->receive.active || !q->rx_stripe_point || h->sequence != op->sequence ||
 +	    h->total != op->total ||
 +	    h->offset != q->rx_stripe_point + q->rx_stripe_received) {
-+		sn_ack(q, SN_ACK, h->sequence, SN_PROTOCOL);
++		sn_ack(q, SN_ACK, h->sequence, SN_PROTOCOL, h->ack_sequence);
 +		sn_qp_error(q, IB_WC_REM_INV_REQ_ERR); return;
 +	}
 +	if (sn_mr_copy(q->rx_stripe_mr, q->rx_stripe_address + h->offset,
@@ -4310,7 +4382,14 @@ new file mode 100644
 +}
 +static void sn_receive_request(struct sn_qp *q, const struct sn_header *h, const u8 *payload)
 +{
-+	enum sn_fragment_result result = sn_fragment(&q->receive, h);
++	enum sn_fragment_result result;
++
++	/* A fragment of another attempt of the operation being assembled is
++	 * stale (v4): it must not append to this attempt's bytes. */
++	if (q->receive.active && h->sequence == q->receive.operation.sequence &&
++	    h->ack_sequence != q->receive.operation.ack_sequence)
++		return;
++	result = sn_fragment(&q->receive, h);
 +
 +	if (h->opcode == SN_READ && result == SN_FRAGMENT_DROP)
 +		sn_dev(q->ib.device)->zc_read_req_drop++;
@@ -4332,11 +4411,11 @@ new file mode 100644
 +				q->response_active = true; q->response_sent = false;
 +				q->response_offset = 0;
 +			}
-+		} else sn_ack(q, SN_ACK, h->sequence, q->receive.replay_status);
++		} else sn_ack(q, SN_ACK, h->sequence, q->receive.replay_status, h->ack_sequence);
 +		return;
 +	}
 +	if (result == SN_FRAGMENT_INVALID) {
-+		sn_ack(q, SN_ACK, h->sequence, SN_PROTOCOL);
++		sn_ack(q, SN_ACK, h->sequence, SN_PROTOCOL, h->ack_sequence);
 +		sn_qp_error(q, IB_WC_REM_INV_REQ_ERR); return;
 +	}
 +	if (result != SN_FRAGMENT_START && result != SN_FRAGMENT_APPEND) return;
@@ -4347,7 +4426,7 @@ new file mode 100644
 +		q->response_active = false;
 +		sn_response_release(q);
 +		if ((h->opcode == SN_SEND || h->opcode == SN_WRITE_IMM) && !q->rq_count) {
-+			sn_dev(q->ib.device)->rnr_sent++; sn_ack(q, SN_ACK, h->sequence, SN_RNR); return;
++			sn_dev(q->ib.device)->rnr_sent++; sn_ack(q, SN_ACK, h->sequence, SN_RNR, h->ack_sequence); return;
 +		}
 +		if (h->opcode == SN_SEND) {
 +			w = &q->rq[q->rq_head];
@@ -4401,7 +4480,7 @@ new file mode 100644
 +	if (h->opcode == SN_SEND) sn_dev(q->ib.device)->send_bytes += h->total;
 +	else sn_dev(q->ib.device)->write_bytes += h->total;
 +	sn_operation_commit(&q->receive, SN_OK);
-+	sn_ack(q, SN_ACK, h->sequence, SN_OK);
++	sn_ack(q, SN_ACK, h->sequence, SN_OK, h->ack_sequence);
 +}
 +void sn_engine_receive(struct sn_device *d, const void *frame, size_t bytes)
 +{
@@ -4429,6 +4508,9 @@ new file mode 100644
 +	case SN_HELLO_ACK: sn_receive_hello_ack(d, &h); return;
 +	case SN_BIND: sn_receive_bind(d, &h, false); return;
 +	case SN_BIND_ACK: sn_receive_bind(d, &h, true); return;
++	/* v4 link frames: the link state machine (rail groups) handles them;
++	 * nothing here may count them as bad QP frames. */
++	case SN_LINK_HELLO: case SN_LINK_DOWN: return;
 +	}
 +	if (!q || !q->bound || !sn_qp_responds(q) || !sn_ready(&d->ready)) return;
 +	if (!sn_admit(&q->binding, &h)) {
@@ -4477,6 +4559,7 @@ new file mode 100644
 +					   w->opcode == SN_WRITE_IMM ? SN_ZC_WRITE_IMM : SN_ZC_SEND);
 +
 +	h.sequence = q->next_sequence; h.total = w->length; h.offset = q->stripe_point;
++	h.ack_sequence = q->attempt;
 +	if (h.opcode != SN_ZC_SEND) { h.address = w->remote_address; h.rkey = w->rkey; }
 +	h.imm = w->imm;
 +	return h;
@@ -4601,6 +4684,7 @@ new file mode 100644
 +				struct sn_header p = sn_out_header(q, SN_READ_PROBE);
 +
 +				p.sequence = q->read_request.sequence;
++				p.ack_sequence = q->read_request.ack_sequence;
 +				p.total = q->read_request.total;
 +				if (!sn_ring_send(d, &p, NULL, false))
 +					d->zc_read_probe++;
@@ -4624,6 +4708,7 @@ new file mode 100644
 +				} else {
 +					h = sn_out_header(q, SN_READ_REPLY);
 +					h.sequence = q->read_request.sequence;
++					h.ack_sequence = q->read_request.ack_sequence;
 +					h.total = q->read_request.total;
 +					ret = sn_fragments_send(d, &h, q->read_snapshot,
 +								&q->response_offset, true);
@@ -4654,6 +4739,7 @@ new file mode 100644
 +			sn_qp_error(q, IB_WC_LOC_PROT_ERR); return;
 +		}
 +		q->active = true; q->outgoing_sent = false;
++		q->attempt = 1;
 +		q->outgoing_offset = q->retries = q->rnr_retries = 0;
 +		q->zc_send_fault = 0; q->zc_ready_held = false; q->send_staged = false;
 +		if (w->opcode != SN_READ && q->zc_op) {
@@ -4756,6 +4842,7 @@ new file mode 100644
 +	}
 +	h = sn_out_header(q, w->opcode);
 +	h.sequence = q->next_sequence; h.total = w->length;
++	h.ack_sequence = q->attempt;
 +	h.address = w->remote_address; h.rkey = w->rkey; h.imm = w->imm;
 +	if (q->zc_op && !(w->opcode == SN_READ && q->zc_read_staged) &&
 +	    !(w->opcode == SN_SEND && q->send_staged)) {

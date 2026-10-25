@@ -12,6 +12,7 @@ static struct sn_header header(void)
 	h.src_epoch = 3; h.dst_epoch = 4;
 	h.src_generation = 5; h.dst_generation = 6;
 	h.sequence = 0xffffff;
+	h.ack_sequence = 1;	/* v4: every request carries its attempt */
 	return h;
 }
 static void repair_crc(sn_u8 *p, size_t n)
@@ -116,13 +117,14 @@ static void test_opcodes(void)
 		if (opcode == SN_ACK || opcode == SN_READ_ACK) {
 			h.ack_sequence = h.sequence; h.sequence = 0;
 		}
+		if (opcode == SN_CREDIT) h.ack_sequence = 0;
 		assert(!sn_encode(p, sizeof(p), &h));
 		assert(!sn_decode(&got, p, SN_HEADER));
 		assert(!memcmp(&got, &h, sizeof(h)));
 	}
 	h = header(); h.opcode = SN_READ; h.rkey = 1;
 	h.address = ~(sn_u64)0; h.total = 1; assert(!sn_header_valid(&h));
-	h = header(); h.opcode = SN_CREDIT; h.total = SN_QUEUE_DEPTH; assert(sn_header_valid(&h));
+	h = header(); h.opcode = SN_CREDIT; h.ack_sequence = 0; h.total = SN_QUEUE_DEPTH; assert(sn_header_valid(&h));
 	h.total = SN_QUEUE_DEPTH + 1; assert(!sn_header_valid(&h));
 	h = header(); h.opcode = SN_ACK; h.sequence = 0;
 	h.status = SN_STAGED; assert(sn_header_valid(&h));
@@ -155,7 +157,11 @@ static void test_zc_descriptors(void)
 	h.length = 1; assert(!sn_header_valid(&h)); h.length = 0;
 	h.offset = 1; assert(!sn_header_valid(&h)); h.offset = 0;
 	h.status = SN_ACCESS; assert(!sn_header_valid(&h)); h.status = SN_OK;
-	h.ack_sequence = 1; assert(!sn_header_valid(&h)); h.ack_sequence = 0;
+	h.ack_sequence = 0; assert(!sn_header_valid(&h));		/* v4: attempt >= 1 */
+	h.ack_sequence = SN_ATTEMPT_MAX + 1; assert(!sn_header_valid(&h));
+	h.ack_sequence = 2; h.length = SN_DEAD_NONCE_BYTES; assert(sn_header_valid(&h));
+	h.ack_sequence = 1; assert(!sn_header_valid(&h));	/* a dead nonce needs attempt > 1 */
+	h.length = 0;
 	h.sequence = 0; assert(sn_header_valid(&h)); h.sequence = 0xffffff;	/* v3: PSN 0 */
 	h.total = 0; assert(!sn_header_valid(&h));
 	h.total = SN_MAX_MESSAGE; assert(sn_header_valid(&h));
@@ -175,7 +181,11 @@ static void test_zc_descriptors(void)
 	h.length = 1; assert(!sn_header_valid(&h)); h.length = 0;
 	h.offset = 1; assert(!sn_header_valid(&h)); h.offset = 0;
 	h.status = SN_ACCESS; assert(!sn_header_valid(&h)); h.status = SN_OK;
-	h.ack_sequence = 1; assert(!sn_header_valid(&h)); h.ack_sequence = 0;
+	h.ack_sequence = 0; assert(!sn_header_valid(&h));		/* v4: attempt >= 1 */
+	h.ack_sequence = SN_ATTEMPT_MAX + 1; assert(!sn_header_valid(&h));
+	h.ack_sequence = 2; h.length = SN_DEAD_NONCE_BYTES; assert(sn_header_valid(&h));
+	h.ack_sequence = 1; assert(!sn_header_valid(&h));	/* a dead nonce needs attempt > 1 */
+	h.length = 0;
 	h.sequence = 0; assert(sn_header_valid(&h)); h.sequence = 0xffffff;
 	h.rkey = 0; assert(!sn_header_valid(&h)); h.rkey = 7;
 	h.total = 0; assert(!sn_header_valid(&h));
@@ -183,6 +193,7 @@ static void test_zc_descriptors(void)
 	h.total = SN_MAX_MESSAGE + 1; assert(!sn_header_valid(&h)); h.total = SN_MESSAGE;
 
 	h = header(); h.opcode = SN_ZC_READY; h.sequence = 0; h.ack_sequence = 0xffffff;
+	h.offset = 1;	/* v4: the attempt answered */
 	assert(sn_header_valid(&h));
 	assert(!sn_encode(p, sizeof(p), &h) && !sn_decode(&got, p, SN_HEADER));
 	assert(!memcmp(&got, &h, sizeof(h)));
@@ -212,11 +223,13 @@ static void test_zc_read_descriptor(void)
 	assert(!memcmp(&got, &h, sizeof(h)));
 	assert(got.opcode == SN_ZC_READ && got.rkey == 7 && got.address == SN_FRAME &&
 	       got.total == SN_MESSAGE && got.sequence == 0xffffff &&
-	       !got.length && !got.offset && !got.status && !got.ack_sequence);
+	       !got.length && !got.offset && !got.status && got.ack_sequence == 1);
 	h.length = 1; assert(!sn_header_valid(&h)); h.length = 0;
 	h.offset = 1; assert(!sn_header_valid(&h)); h.offset = 0;
 	h.status = SN_ACCESS; assert(!sn_header_valid(&h)); h.status = SN_OK;
-	h.ack_sequence = 1; assert(!sn_header_valid(&h)); h.ack_sequence = 0;
+	h.ack_sequence = 0; assert(!sn_header_valid(&h));
+	h.ack_sequence = 2; h.length = SN_DEAD_NONCE_BYTES; assert(sn_header_valid(&h));
+	h.ack_sequence = 1; assert(!sn_header_valid(&h)); h.length = 0;
 	h.sequence = 0; assert(sn_header_valid(&h)); h.sequence = 0xffffff;
 	h.rkey = 0; assert(!sn_header_valid(&h)); h.rkey = 7;
 	h.total = 0; assert(!sn_header_valid(&h));
@@ -244,8 +257,8 @@ static void test_wire_version(void)
 	assert(!sn_decode(&got, p, SN_HEADER) && got.opcode == SN_READ_ACK);
 	p[5] = 1; assert(sn_decode(&got, p, SN_HEADER));
 	repair_crc(p, SN_HEADER);
-	assert(SN_VERSION == 3);
-	puts("ok 10 - the wire version is checked in every frame, and SN_VERSION is 3");
+	assert(SN_VERSION == 4);
+	puts("ok 10 - the wire version is checked in every frame, and SN_VERSION is 4");
 }
 /* The probe that recovers a lost READ_ACK while the connection is idle. */
 static void test_read_probe(void)
@@ -265,7 +278,7 @@ static void test_read_probe(void)
 	h.address = SN_FRAME; assert(!sn_header_valid(&h)); h.address = 0;
 	h.rkey = 1; assert(!sn_header_valid(&h)); h.rkey = 0;
 	h.status = SN_ACCESS; assert(!sn_header_valid(&h)); h.status = SN_OK;
-	h.ack_sequence = 1; assert(!sn_header_valid(&h));
+	h.ack_sequence = 0; assert(!sn_header_valid(&h)); h.ack_sequence = 1;	/* v4: the READ's attempt */
 	h.total = SN_MESSAGE + 1; assert(!sn_header_valid(&h));
 	puts("ok 11 - READ probe: serial and length only, no payload and no remote key");
 }
@@ -346,11 +359,96 @@ static void test_striping(void)
 	h.total = SN_MAX_MESSAGE + 1; assert(!sn_header_valid(&h));
 	puts("ok 13 - striping: a frame-aligned split point on zero-copy SEND/WRITE descriptors only; SN_STRIPE from it on");
 }
+/* v4: attempts on every request and reply, the dead-nonce payload of a
+ * superseding attempt, and the per-link incarnation handshake. */
+static void test_v4(void)
+{
+	static const unsigned int requests[] = { SN_SEND, SN_WRITE, SN_WRITE_IMM,
+		SN_READ_REPLY, SN_READ, SN_ZC_SEND, SN_ZC_WRITE, SN_ZC_WRITE_IMM,
+		SN_ZC_READ, SN_STRIPE, SN_READ_PROBE };
+	struct sn_header h, got;
+	sn_u8 p[SN_FRAME];
+	unsigned int i;
+
+	for (i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
+		unsigned int op = requests[i];
+
+		h = header(); h.opcode = op; h.total = 2 * SN_FRAME;
+		if (sn_write_opcode(op) || op == SN_READ || op == SN_ZC_WRITE ||
+		    op == SN_ZC_WRITE_IMM || op == SN_ZC_READ) h.rkey = 7;
+		if (op == SN_SEND || sn_write_opcode(op) || op == SN_READ_REPLY) h.length = 100;
+		if (op == SN_STRIPE) { h.offset = SN_FRAME; h.length = 100; }
+		assert(sn_header_valid(&h));
+		h.ack_sequence = SN_ATTEMPT_MAX; assert(sn_header_valid(&h));
+		h.ack_sequence = SN_ATTEMPT_MAX + 1; assert(!sn_header_valid(&h));
+		h.ack_sequence = 0; assert(!sn_header_valid(&h));
+	}
+	/* The dead nonce: exactly 8 bytes, only on a superseding attempt, only
+	 * where no message bytes travel. */
+	for (i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
+		unsigned int op = requests[i];
+
+		if (op != SN_READ && op != SN_ZC_SEND && op != SN_ZC_WRITE &&
+		    op != SN_ZC_WRITE_IMM && op != SN_ZC_READ) continue;
+		h = header(); h.opcode = op; h.total = 1; h.ack_sequence = 3;
+		if (op != SN_ZC_SEND) h.rkey = 7;
+		h.length = SN_DEAD_NONCE_BYTES; assert(sn_header_valid(&h));	/* not bounded by total */
+		sn_put64(p + SN_HEADER, 0x1122334455667788ULL);
+		assert(!sn_encode(p, sizeof(p), &h) && !sn_decode(&got, p, SN_HEADER + h.length));
+		assert(!memcmp(&got, &h, sizeof(h)) && sn_get64(p + SN_HEADER) == 0x1122334455667788ULL);
+		h.length = SN_DEAD_NONCE_BYTES - 1; assert(!sn_header_valid(&h));
+		h.length = SN_DEAD_NONCE_BYTES + 1; assert(!sn_header_valid(&h));
+		h.length = SN_DEAD_NONCE_BYTES; h.ack_sequence = 1; assert(!sn_header_valid(&h));
+	}
+	h = header(); h.opcode = SN_ZC_READY; h.sequence = 0; h.offset = SN_ATTEMPT_MAX;
+	assert(sn_header_valid(&h));
+	h.offset = SN_ATTEMPT_MAX + 1; assert(!sn_header_valid(&h));
+	h.offset = 0; assert(!sn_header_valid(&h));
+	h = header(); h.opcode = SN_ACK; h.sequence = 0; h.status = SN_RNR;
+	h.offset = 0; assert(sn_header_valid(&h));			/* a retained result */
+	h.offset = SN_ATTEMPT_MAX; assert(sn_header_valid(&h));
+	h.offset = SN_ATTEMPT_MAX + 1; assert(!sn_header_valid(&h));
+	h = header(); h.opcode = SN_READ_ACK; h.sequence = 0; h.offset = 1; assert(!sn_header_valid(&h));
+	/* SN_LINK_HELLO: token, incarnation, echoed peer incarnation, caps; nothing else. */
+	h = (struct sn_header){0}; h.opcode = SN_LINK_HELLO;
+	h.sequence = 0x0123456789abcdefULL; h.ack_sequence = 0xfedcba9876543210ULL;
+	h.src_epoch = 11; h.total = SN_CAPS_KNOWN;
+	assert(sn_header_valid(&h));					/* echo 0: peer not known yet */
+	h.dst_epoch = 12; assert(sn_header_valid(&h));
+	assert(!sn_encode(p, sizeof(p), &h) && !sn_decode(&got, p, SN_HEADER));
+	assert(!memcmp(&got, &h, sizeof(h)));
+	got = h; got.src_epoch = 0; assert(!sn_header_valid(&got));
+	got = h; got.sequence = got.ack_sequence = 0; assert(!sn_header_valid(&got));
+	got = h; got.sequence = 0; assert(sn_header_valid(&got));	/* either half nonzero */
+	got = h; got.total = SN_CAPS_KNOWN << 1; assert(!sn_header_valid(&got));
+	got = h; got.src_qpn = 1; assert(!sn_header_valid(&got));
+	got = h; got.dst_generation = 1; assert(!sn_header_valid(&got));
+	got = h; got.offset = 1; assert(!sn_header_valid(&got));
+	got = h; got.length = 1; assert(!sn_header_valid(&got));
+	got = h; got.address = 1; assert(!sn_header_valid(&got));
+	got = h; got.rkey = 1; assert(!sn_header_valid(&got));
+	got = h; got.status = 1; assert(!sn_header_valid(&got));
+	got = h; got.imm = 1; assert(!sn_header_valid(&got));
+	/* SN_LINK_DOWN: the dead pairing, the token, notice or acknowledgement. */
+	h = (struct sn_header){0}; h.opcode = SN_LINK_DOWN;
+	h.sequence = 5; h.src_epoch = 11; h.dst_epoch = 12;
+	assert(sn_header_valid(&h));
+	h.status = SN_LINK_ACKED; assert(sn_header_valid(&h));
+	assert(!sn_encode(p, sizeof(p), &h) && !sn_decode(&got, p, SN_HEADER));
+	assert(!memcmp(&got, &h, sizeof(h)));
+	got = h; got.status = SN_LINK_ACKED + 1; assert(!sn_header_valid(&got));
+	got = h; got.src_epoch = 0; assert(!sn_header_valid(&got));
+	got = h; got.dst_epoch = 0; assert(!sn_header_valid(&got));
+	got = h; got.sequence = 0; assert(!sn_header_valid(&got));
+	got = h; got.total = 1; assert(!sn_header_valid(&got));
+	got = h; got.src_qpn = 1; assert(!sn_header_valid(&got));
+	puts("ok 14 - v4: attempts on requests, READY and ACK; the dead nonce only on a superseding descriptor or READ; LINK_HELLO and LINK_DOWN carry nothing QP-scoped");
+}
 int main(void)
 {
 	unsigned int id;
 
-	puts("1..13");
+	puts("1..14");
 	test_codec(); test_admission(); test_opcodes(); test_zc_descriptors();
 	assert(sn_crc((const sn_u8 *)"123456789", 9) == 0xe3069283U);
 	for (id = 0; id <= 0xffff; id++) {
@@ -359,6 +457,6 @@ int main(void)
 	}
 	puts("ok 8 - CRC32C reference vector and exhaustive admitted PCI identity predicate");
 	test_zc_read_descriptor(); test_wire_version(); test_read_probe();
-	test_write_imm(); test_striping();
+	test_write_imm(); test_striping(); test_v4();
 	return 0;
 }

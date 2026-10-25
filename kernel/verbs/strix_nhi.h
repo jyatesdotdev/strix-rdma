@@ -159,6 +159,9 @@ struct sn_qp {
 	 * it stood when the operation started, so a zc_threshold change cannot
 	 * move an operation between paths half way through. */
 	bool zc_op;
+	/* v4: the active SQ operation's attempt, from 1; requests carry it and
+	 * READY/RNR/STAGED answering another attempt are ignored. */
+	u32 attempt;
 	/* Striping (stripe_percent), sender: the split point of the active SQ
 	 * operation (0 when not striped) and the next framed byte to send. */
 	u32 stripe_point, stripe_offset;
