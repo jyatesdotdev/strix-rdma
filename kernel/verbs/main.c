@@ -243,7 +243,6 @@ static int sn_remote_rxhop(struct sn_link *l, const char *key, u64 *hop)
 }
 static int sn_refresh(struct sn_link *l)
 {
-	struct sn_device *d = l->device;
 	struct tb_xdomain *xd = tb_service_parent(l->service);
 	u64 hop;
 	int ret;
@@ -269,10 +268,10 @@ static int sn_refresh(struct sn_link *l)
 	}
 	/* A quarantined link is never restarted in place (v4); it rejoins only
 	 * when its service is re-probed. */
-	if (!l->rings_started && d->ready.carrier && l->lstate != SN_LS_QUARANTINED)
+	if (!l->rings_started && l->carrier && l->lstate != SN_LS_QUARANTINED)
 		return sn_rings_start(l);
 	/* Retry a pending data-tuple enable after an earlier busy core. */
-	if (l->rings_started && !d->zdata && !l->zc_unavail && l->data_tx_ring) {
+	if (l->rings_started && !l->zdata && !l->zc_unavail && l->data_tx_ring) {
 		ret = sn_data_rings_start(l);
 		if (ret == -ENOMEM)
 			l->zc_unavail = true;
@@ -281,14 +280,57 @@ static int sn_refresh(struct sn_link *l)
 	}
 	return 0;
 }
+/* One link's maintenance: carrier, ring (re)start, rendezvous publish. Alone,
+ * a link failure is the device's, as before rail groups; grouped, it marks
+ * the link for quarantine and the device lives on its other link. */
+static void sn_link_maintain(struct sn_device *d, struct sn_link *l)
+{
+	struct tb_xdomain *xd = tb_service_parent(l->service);
+	bool stopping;
+	int ret = 0;
+
+	/* TB-IP is optional: without it the wire handshake alone proves link and
+	 * peer liveness (the XDomain's existence means the link enumerated). */
+	l->carrier = l->netdev ? netif_running(l->netdev) && netif_carrier_ok(l->netdev) : true;
+	sn_device_ready_update(d);
+	/* Latch even a down/up event entirely between worker passes. Do not
+	 * overwrite the loss with current carrier and reuse the old DMA paths. */
+	if (l->reset_rings) {
+		ret = sn_rings_stop(l);
+		if (!ret) l->reset_rings = false;
+	}
+	if (!ret) ret = sn_refresh(l);
+	stopping = smp_load_acquire(&xd->native_dma_stopping);
+	if (d->grouped) {
+		if (((ret && ret != -EAGAIN) || stopping || READ_ONCE(xd->is_unplugged)) &&
+		    l->lstate != SN_LS_QUARANTINED)
+			l->faulted = true;
+	} else {
+		if (ret) {
+			d->ready.peer_ready = 0;
+			if (d->qp && d->qp->bound) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
+		}
+		if ((ret != -EAGAIN && ret) || l->net_gone || stopping) {
+			d->dead = true;
+			if (d->qp) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
+		}
+	}
+	/* Static rendezvous is a one-shot immediate; retry until the core takes it. */
+	if (!l->static_published) {
+		ret = sn_publish(l);
+		if (!ret) l->static_published = true;
+		else if (ret != -EAGAIN)
+			pr_notice_ratelimited("strix_nhi: static rendezvous publish failed: %d\n", ret);
+	}
+}
 /* One maintenance + drain pass. Returns true while the link is still busy, so
  * the poller re-passes immediately instead of sleeping. */
 static bool sn_pass(struct sn_device *d)
 {
-	struct sn_link *l = d->link;
 	bool active, was_active, progress;
 	unsigned long long rx0, tx0;
-	int ret, budget;
+	unsigned int i;
+	int budget;
 
 	mutex_lock(&d->lock);
 	if (d->dead) { mutex_unlock(&d->lock); return false; }
@@ -301,36 +343,16 @@ static bool sn_pass(struct sn_device *d)
 		d->last_pass_ns = now;
 	}
 	was_active = sn_ready(&d->ready);
-	/* TB-IP is optional: without it the wire handshake alone proves link and
-	 * peer liveness (the XDomain's existence means the link enumerated). */
-	d->ready.carrier = l->netdev ? netif_running(l->netdev) && netif_carrier_ok(l->netdev) : true;
-	ret = 0;
-	/* Latch even a down/up event entirely between worker passes. Do not
-	 * overwrite the loss with current carrier and reuse the old DMA paths. */
-	if (l->reset_rings) {
-		ret = sn_rings_stop(l);
-		if (!ret) l->reset_rings = false;
-	}
-	if (!ret) ret = sn_refresh(l);
-	if (ret) {
-		d->ready.peer_ready = 0;
-		if (d->qp && d->qp->bound) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
-	}
-	if ((ret != -EAGAIN && ret) || l->net_gone ||
-	    smp_load_acquire(&tb_service_parent(l->service)->native_dma_stopping)) {
-		d->dead = true;
-		if (d->qp) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
-	}
-	/* Static rendezvous is a one-shot immediate; retry until the core takes it. */
-	if (!l->static_published) {
-		ret = sn_publish(l);
-		if (!ret) l->static_published = true;
-		else if (ret != -EAGAIN)
-			pr_notice_ratelimited("strix_nhi: static rendezvous publish failed: %d\n", ret);
-	}
+	for (i = 0; i < SN_MAX_LINKS; i++)
+		if (d->links[i])
+			sn_link_maintain(d, d->links[i]);
 	active = !d->dead && sn_ready(&d->ready);
-	if ((!d->ready.carrier || d->dead) && l->tx_ring)
-		sn_rings_stop(l);
+	for (i = 0; i < SN_MAX_LINKS; i++) {
+		struct sn_link *l = d->links[i];
+
+		if (l && (!l->carrier || d->dead) && l->tx_ring)
+			sn_rings_stop(l);
+	}
 	/* Drain-until-idle with a bounded budget, then release the lock so uverbs
 	 * (poll_cq etc.) gets in during sustained bursts. Bursts reschedule at
 	 * zero delay; idle work falls through to the bounded spin below. */
@@ -357,6 +379,34 @@ static bool sn_pass(struct sn_device *d)
 	if (READ_ONCE(d->dead)) return false;
 	return progress;
 }
+/* Lock-free hints for the poller, which alone runs them and is parked while a
+ * link is unpublished: control frames queued on any link, and the most recent
+ * control transmit on any. */
+static bool sn_control_pending(struct sn_device *d)
+{
+	unsigned int i;
+
+	for (i = 0; i < SN_MAX_LINKS; i++) {
+		struct sn_link *l = READ_ONCE(d->links[i]);
+
+		if (l && READ_ONCE(l->control_count))
+			return true;
+	}
+	return false;
+}
+static u64 sn_last_tx_ns(struct sn_device *d)
+{
+	unsigned int i;
+	u64 last = 0;
+
+	for (i = 0; i < SN_MAX_LINKS; i++) {
+		struct sn_link *l = READ_ONCE(d->links[i]);
+
+		if (l)
+			last = max(last, READ_ONCE(l->last_tx_ns));
+	}
+	return last;
+}
 /* Resident poller (NAPI-shaped, but in process context so the pass may keep
  * taking d->lock for the CQ and control-ring work).
  *
@@ -378,8 +428,7 @@ static int sn_thread(void *arg)
 
 	while (!kthread_should_stop()) {
 		bool kick = READ_ONCE(d->poll_kick);
-		bool pending = kick || sn_ring_pending(d) ||
-			       READ_ONCE(d->link->control_count);
+		bool pending = kick || sn_ring_pending(d) || sn_control_pending(d);
 
 		if (pending || maintenance) {
 			/* Consume the latch only when this pass acts on it. Clearing it
@@ -408,7 +457,7 @@ static int sn_thread(void *arg)
 			u64 now = ktime_get_ns();
 
 			if (ka && sn_ready(&d->ready) && !READ_ONCE(d->keepalive_due) &&
-			    now - READ_ONCE(d->link->last_tx_ns) >= (u64)ka * 1000 &&
+			    now - sn_last_tx_ns(d) >= (u64)ka * 1000 &&
 			    now - READ_ONCE(d->last_activity_ns) <
 				    (u64)READ_ONCE(keepalive_window_us) * 1000) {
 				WRITE_ONCE(d->keepalive_due, true);
@@ -444,7 +493,7 @@ static int sn_thread(void *arg)
 		 * device exists (it did with wait_event_timeout). */
 		wait_event_idle_timeout(d->poll_wait,
 			READ_ONCE(d->poll_kick) || sn_ring_pending(d) ||
-			READ_ONCE(d->link->control_count) ||
+			sn_control_pending(d) ||
 			READ_ONCE(d->dead) || kthread_should_stop(),
 			msecs_to_jiffies(1));
 		/* Attribute the wake: the latch is only set by sn_schedule, so a
@@ -496,13 +545,14 @@ static int sn_net_event(struct notifier_block *nb, unsigned long event, void *pt
 	if (event == NETDEV_UNREGISTER) ib_device_set_netdev(&d->ib, NULL, 1);
 	mutex_lock(&d->lock);
 	if (event == NETDEV_UNREGISTER || event == NETDEV_DOWN || !netif_carrier_ok(netdev)) {
-		if (d->ready.carrier) {
+		if (l->carrier) {
 			do { d->ready.local_epoch = get_random_u64(); } while (!d->ready.local_epoch);
 			d->ready.local_echo = d->ready.peer_echo = 0;
 			d->ready.peer_ready = 0;
 			d->next_hello = 0;
 		}
-		d->ready.carrier = 0;
+		l->carrier = false;
+		sn_device_ready_update(d);
 		l->reset_rings = true;
 		if (event == NETDEV_UNREGISTER) { l->net_gone = true; l->netdev = NULL; }
 		sn_control_clear(d);
@@ -531,7 +581,7 @@ static int sn_probe(struct tb_service *svc, const struct tb_service_id *id)
 	if (!l) { dev_put(netdev); return -ENOMEM; }
 	d = ib_alloc_device(sn_device, ib);
 	if (!d) { dev_put(netdev); kfree(l); return -ENOMEM; }
-	d->link = l; l->device = d; d->links[0] = l;
+	l->device = d; d->links[0] = l;
 	d->token_hi = sn_token_hi; d->token_lo = sn_token_lo;
 	/* This link incarnation: lives as long as the service stays bound. */
 	do { l->nonce = get_random_u64(); } while (!l->nonce);

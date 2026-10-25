@@ -98,6 +98,8 @@ struct sn_link {
 	unsigned int control_head, control_count;
 	u64 down_n, down_p, next_down;
 	bool down_pending;
+	bool faulted;		/* the platform saw it fail (grouped) */
+	u64 tx_moved_ns;	/* last TX completion, or empty -> queued */
 	/* Model: rings up, rings stopped (quarantine), its TX packet queue. */
 	bool ready, stopped;
 	struct packet *packets;
@@ -116,7 +118,7 @@ struct sn_device {
 	struct sn_link *links[SN_MAX_LINKS];
 	struct sn_link link_storage[SN_MAX_LINKS];
 	u64 token_hi, token_lo, peer_token_hi, peer_token_lo, link_quarantines;
-	u64 link_silences, attempts_superseded, last_engine_ns;
+	u64 link_silences, attempts_superseded, last_engine_ns, link_faults, link_tx_stalls;
 	struct sn_mr mr[2];
 	struct packet packets[SN_RING_SIZE];
 	unsigned int head, count, sends, recvs, errors, placements, read_samples;
@@ -239,9 +241,11 @@ static int sn_link_send(struct sn_link *l, struct sn_header *h, const void *payl
 	bool hs = h->opcode >= SN_HELLO && h->opcode <= SN_BIND_ACK;
 
 	if (!sn_link_local_ready(l)) return -ENOLINK;
+	if (l->faulted) return -EAGAIN;	/* as ring.c: quarantined at the next pass */
 	d = l->device;
 	if (!link && (hs ? !sn_local_ready(&d->ready) : !sn_ready(&d->ready))) return -ENOLINK;
 	if (*l->count >= limit) return -EAGAIN;
+	if (!*l->count) l->tx_moved_ns = now;	/* the stall clock starts */
 	p = &l->packets[(*l->head + *l->count) % SN_RING_SIZE];
 	if (h->length) memcpy(p->data + SN_HEADER, payload, h->length);
 	assert(!sn_encode(p->data, sizeof(p->data), h));
@@ -504,9 +508,11 @@ static void deliver(struct sn_device *from, struct sn_device *to, int *drop_opco
 			struct packet *p = &fl->packets[*fl->head];
 			if (drop_opcode && *drop_opcode == p->data[8]) *drop_opcode = 0;
 			else if (from->lose_link_down && p->data[8] == SN_LINK_DOWN) ;
-			/* A stopped receiving link takes nothing. */
-			else if (tl && !tl->stopped) sn_engine_receive(to, tl, p->data, p->bytes);
+			/* A stopped receiving link takes nothing; a faulted one is
+			 * no longer harvested and its ring stops at quarantine. */
+			else if (tl && !tl->stopped && !tl->faulted) sn_engine_receive(to, tl, p->data, p->bytes);
 			*fl->head = (*fl->head + 1) % SN_RING_SIZE; (*fl->count)--;
+			fl->tx_moved_ns = now;		/* TX completion */
 		}
 	}
 }
@@ -2555,21 +2561,25 @@ static void test_failover_every_point(void)
 		assert(a->sends == 1 && !a->errors && !b->errors && fo_placed(a, b, c, 0x31));
 		release(a); release(b);
 		for (k = 0; k <= steps + 1; k++) {
-			for (det = 0; det < 4; det++) {
+			for (det = 0; det < 6; det++) {
 				a = pair2(&b);
 				a->zc_defer = b->zc_defer = 64 * 1024;
 				fo_post(a, b, c, (u8)(0x40 + k));
 				fo_run(a, b, 1, k);
 				/* det 3: the sender alone notices and every SN_LINK_DOWN is
 				 * lost, so only the new attempt's dead nonce tells the receiver. */
-				if (det != 1) sn_link_quarantine(a, a->links[0]);
+				/* det 4/5: the platform marks the sender's / receiver's
+				 * link faulted; its engine quarantines it next pass. */
+				if (det == 4) a->links[0]->faulted = true;
+				else if (det == 5) b->links[0]->faulted = true;
+				else if (det != 1) sn_link_quarantine(a, a->links[0]);
 				if (det == 1 || det == 2) sn_link_quarantine(b, b->links[0]);
 				a->lose_link_down = det == 3;
 				fo_run(a, b, 1, 3000);
 				a->lose_link_down = false;
 				if (a->sends != 1 || a->errors || b->errors || !fo_placed(a, b, c, (u8)(0x40 + k))) {
 					fprintf(stderr, "failover: %s, link died after %u of %u steps, detected by %s: sends %u errors %u/%u placed %d\n",
-						fo_names[c], k, steps, det == 0 ? "sender" : det == 1 ? "receiver" : det == 2 ? "both" : "sender, notices lost",
+						fo_names[c], k, steps, det == 0 ? "sender" : det == 1 ? "receiver" : det == 2 ? "both" : det == 3 ? "sender, notices lost" : det == 4 ? "sender's platform" : "receiver's platform",
 						a->sends, a->errors, b->errors, fo_placed(a, b, c, (u8)(0x40 + k)));
 					assert(0);
 				}
@@ -2579,6 +2589,7 @@ static void test_failover_every_point(void)
 				fo_run(a, b, 2, 400);
 				assert(a->links[0]->lstate == SN_LS_QUARANTINED && b->links[0]->lstate == SN_LS_QUARANTINED);
 				assert(!a->links[0]->down_pending && !b->links[0]->down_pending);
+				if (det >= 4) assert((det == 4 ? a : b)->link_faults == 1);
 				assert(a->links[1]->lstate != SN_LS_QUARANTINED && b->links[1]->lstate != SN_LS_QUARANTINED);
 				/* The QP lives on: the next operation completes on the other cable. */
 				if (k == steps / 2) {
@@ -2592,7 +2603,7 @@ static void test_failover_every_point(void)
 		}
 	}
 	sn_stripe_percent = 0;
-	printf("ok 57 - whole-attempt failover: %u runs, every operation type, the carrying link killed after every step, detected by sender, receiver or both, or with every notice lost: one completion, byte-exact, QP survives\n", runs);
+	printf("ok 57 - whole-attempt failover: %u runs, every operation type, the carrying link killed after every step, detected by sender, receiver, both or either's platform, or with every notice lost: one completion, byte-exact, QP survives\n", runs);
 }
 /* Losing both links ends the session: the QP flushes, nothing hangs. */
 static void test_failover_both_links(void)
@@ -2638,9 +2649,39 @@ static void test_link_silence(void)
 	release(a); release(b);
 	puts("ok 59 - silence quarantines an up link after a second, never the last link, and not across a local stall");
 }
+/* A control TX ring that stops completing quarantines its link after
+ * SN_LINK_TX_STALL_NS, the peer following on SN_LINK_DOWN; never the last
+ * link. (A local stall restarting the clock is the end of test 59.) */
+static void test_link_tx_stall(void)
+{
+	struct sn_device *b, *a = pair2(&b);
+	struct sn_link *l0 = a->links[0];
+	unsigned int i;
+
+	for (i = 0; i < 300 && l0->lstate != SN_LS_QUARANTINED; i++) {
+		now += 1000000;
+		sn_engine_progress(a); sn_engine_progress(b);
+		a->links[0] = NULL;			/* a's link-0 frames never complete */
+		deliver(a, b, NULL);
+		a->links[0] = l0;
+		deliver(b, a, NULL);
+	}
+	assert(l0->lstate == SN_LS_QUARANTINED && a->link_tx_stalls == 1 && !a->link_silences);
+	assert(i >= 99 && i < 110);			/* about SN_LINK_TX_STALL_NS */
+	for (i = 0; i < 300 && b->links[0]->lstate != SN_LS_QUARANTINED; i++) step(a, b, NULL, NULL);
+	assert(b->links[0]->lstate == SN_LS_QUARANTINED && i < 10);
+	assert(a->links[1]->lstate != SN_LS_QUARANTINED && !a->errors && !b->errors);
+	release(a); release(b);
+	/* The last link is never quarantined for it. */
+	a = endpoint(10, 20, 100, 200);
+	for (i = 0; i < 500; i++) { now += 1000000; sn_engine_progress(a); }
+	assert(a->links[0]->lstate != SN_LS_QUARANTINED && !a->link_tx_stalls);
+	release(a);
+	puts("ok 60 - a stalled control TX ring quarantines its link after 100 ms, the peer following; never the last link");
+}
 int main(void)
 {
-	puts("1..59");
+	puts("1..60");
 	test_send(); test_write_read(); test_failures(); test_gating_window();
 	test_control_overflow(); test_handshake();
 	test_zc(); test_zc_rnr(); test_zc_retry_ready(); test_zc_retry_burst();
@@ -2675,6 +2716,7 @@ int main(void)
 	test_v4_attempts();
 	test_link_waits_for_association(); test_link_association(); test_link_accepts_before_echo(); test_link_quarantine_causes();
 	test_failover_every_point(); test_failover_both_links(); test_link_silence();
+	test_link_tx_stall();
 	assert(!warnings);
 	return 0;
 }

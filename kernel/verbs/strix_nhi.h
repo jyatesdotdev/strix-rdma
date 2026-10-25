@@ -51,6 +51,32 @@ extern unsigned int sn_stripe_percent, sn_stripe_inflight;
 #define SN_ACCESS_FLAGS (IB_ACCESS_LOCAL_WRITE | IB_ACCESS_REMOTE_WRITE | IB_ACCESS_REMOTE_READ)
 
 struct sn_device;
+/* One NHI's DMA view of an MR. Zero-copy frames point straight at these
+ * addresses, and each NHI (one per cable on this platform) has its own: a
+ * grouped device bursts an attempt through whichever cable carries it. */
+#define SN_MR_MAPS 2
+struct sn_mr_map {
+	struct device *dev;	/* the NHI (a held reference); NULL: slot free */
+	struct sg_table *sgt;	/* the mapped table */
+	int nents;		/* its DMA-mapped entries */
+	/* CPU MR beyond its first NHI: a copy of the umem's table, because
+	 * dma_map_sg() writes the device's addresses into the entries. */
+	struct sg_table clone;
+	bool cloned;
+	/* GPU MR beyond its first NHI: its own pinned attachment (the first is
+	 * sn_mr::dmabuf). */
+	struct ib_umem_dmabuf *dmabuf;
+	/* Sequential DMA-lookup cursor, mutated only under d->lock. Bursts walk
+	 * an MR forward one frame at a time, so resuming from the last position
+	 * makes each lookup O(1) amortized instead of O(nents). Without it the
+	 * per-frame walk was quadratic over a burst, and because dma_map_sg's
+	 * merged segment count depends on allocation contiguity, throughput came
+	 * out bimodal: ~1100 MiB/s on a freshly allocated contiguous MR vs
+	 * 45-150 MiB/s on a fragmented one with ~2048 segments. */
+	struct scatterlist *cur_sg;
+	unsigned int cur_idx;
+	u64 cur_off;
+};
 struct sn_mr {
 	struct ib_mr ib;
 	struct ib_umem *umem;
@@ -58,21 +84,9 @@ struct sn_mr {
 	u64 base, size, pinned;
 	u32 access;
 	unsigned int users;
-	/* Scatterlist DMA-mapped for the NHI device at registration (zero-copy
-	 * data-ring frames point directly at these addresses). 0 when unmapped. */
-	int map_nents;
-	struct device *map_dev;
-	/* Sequential DMA-lookup cursor, valid only while map_nents != 0 and
-	 * mutated only under d->lock. Bursts walk an MR forward one frame at a
-	 * time, so resuming from the last position makes each lookup O(1)
-	 * amortized instead of O(map_nents). Without it the per-frame walk was
-	 * quadratic over a burst, and because dma_map_sg's merged segment count
-	 * depends on allocation contiguity, throughput came out bimodal:
-	 * ~1100 MiB/s on a freshly allocated contiguous MR vs 45-150 MiB/s on a
-	 * fragmented one with ~2048 segments. */
-	struct scatterlist *cur_sg;
-	unsigned int cur_idx;
-	u64 cur_off;
+	/* Per-NHI mappings: made on first zero-copy use for a CPU MR, at
+	 * registration for a GPU MR. Slot 0 maps the umem's own table. */
+	struct sn_mr_map map[SN_MR_MAPS];
 	/* GPU memory (DMA-BUF) MR: the pinned attachment whose exporter mapping,
 	 * made for the NHI, the data path uses as is (never re-mapped or synced
 	 * here), and the CPU mapping the staged paths copy through. NULL for an
@@ -227,10 +241,10 @@ struct sn_slot {
 	bool done, canceled;
 };
 /* One Thunderbolt link (one XDomain service, i.e. one cable): its rings,
- * slots, HopIDs and path state. A device has exactly one today; rail groups
- * (docs/RAIL_GROUP.md) will give a device up to two. Everything here is
- * guarded by device->lock, except slot completion flags (ring_lock) and the
- * lock-free hints noted below. */
+ * slots, HopIDs and path state. A device has one, or with rail_group up to
+ * SN_MAX_LINKS (docs/RAIL_GROUP.md). Everything here is guarded by
+ * device->lock, except slot completion flags (ring_lock) and the lock-free
+ * hints noted below. */
 struct sn_link {
 	struct sn_device *device;
 	struct tb_service *service;
@@ -264,6 +278,10 @@ struct sn_link {
 	/* Zero-copy data-plane HopIDs (second path tuple); -1 when unavailable. */
 	int in_hop2, out_hop2;
 	bool zc_unavail;
+	/* This link's zero-copy data plane is up (ring.c). */
+	bool zdata;
+	/* Its carrier: thunderbolt-net's, or always up without it. */
+	bool carrier;
 	bool paths_active, rings_started, rx_primed, net_gone;
 	/* The data ring pair is started. Like rings_started for the control pair,
 	 * it makes sn_rings_stop() idempotent: that call is retried while the core
@@ -285,17 +303,29 @@ struct sn_link {
 	 * other up link until the peer acknowledges it. */
 	u64 down_n, down_p, next_down;
 	bool down_pending;
+	/* Grouped only: a link-scoped failure the platform saw (canceled slot,
+	 * failed repost, CRC or overrun, the XDomain going away). The engine
+	 * quarantines the link at the start of its next pass, between steps,
+	 * and sends on it meanwhile report -EAGAIN. */
+	bool faulted;
+	/* When the control TX ring last completed a frame, or last went from
+	 * empty to holding one (SN_LINK_TX_STALL_NS). */
+	u64 tx_moved_ns;
 };
 struct sn_device {
 	struct ib_device ib;
-	/* The single link of this device (see struct sn_link); links[0] names it
-	 * too, for the protocol engine, which iterates links[]. */
-	struct sn_link *link;
+	/* The device's links, in slot order (see struct sn_link). The poller
+	 * reads the array without d->lock; a link is unpublished only while the
+	 * poller is parked. */
 	struct sn_link *links[SN_MAX_LINKS];
+	/* Grouped (rail_group): link failures quarantine the link and the QP
+	 * carries on over another. Otherwise the device has one link and a link
+	 * failure is the QP's, as before rail groups. */
+	bool grouped;
 	/* v4: this module instance's token, and the peer's (learned from its
 	 * first LINK_HELLO; any other later quarantines that link). */
 	u64 token_hi, token_lo, peer_token_hi, peer_token_lo;
-	u64 link_quarantines, link_silences, attempts_superseded;
+	u64 link_quarantines, link_silences, attempts_superseded, link_faults, link_tx_stalls;
 	/* When the engine last ran: a long gap is no evidence of silence. */
 	u64 last_engine_ns;
 	/* Serializes uverbs objects, worker copies, admission, and property state,
@@ -316,7 +346,9 @@ struct sn_device {
 	struct task_struct *thread;
 	wait_queue_head_t poll_wait;
 	bool poll_kick;
-	/* The link's zero-copy data plane is up (set and cleared by ring.c). */
+	/* Some link's zero-copy data plane is up (ring.c, sn_device_ready_update):
+	 * the engine may choose zero-copy. A grouped link is not ready without
+	 * one, so every link an attempt can take has it. */
 	bool zdata;
 	/* Latched from the zc_write module parameter when the data plane comes up.
 	 * A per-device field rather than a global read in protocol.c so the offline
@@ -434,7 +466,23 @@ void sn_ring_receive(struct sn_device *d);
 bool sn_ring_pending(struct sn_device *d);
 void sn_ring_poll_rearm(struct sn_device *d);
 void sn_data_receive(struct sn_device *d);
-dma_addr_t sn_mr_dma(struct sn_mr *m, u64 address, u32 *max_len);
+/* Recompute the device's aggregate readiness, data plane and HELLO caps from
+ * its links (ring.c). */
+void sn_device_ready_update(struct sn_device *d);
+/* A link-scoped failure: grouped, mark the link for quarantine and return
+ * -EAGAIN; otherwise return err (ring.c). */
+int sn_link_error(struct sn_link *l, int err);
+/* The NHI a link's rings DMA through. */
+static inline struct device *sn_link_nhi(const struct sn_link *l)
+{
+	return tb_service_parent(l->service)->tb->nhi->dev;
+}
+/* The MR's mapping for the link's NHI, made on first use for a CPU MR;
+ * ERR_PTR when it has none and cannot get one (mr.c). */
+struct sn_mr_map *sn_mr_mapping(struct sn_link *l, struct sn_mr *m);
+/* The existing mapping for an NHI, or NULL (mr.c). */
+struct sn_mr_map *sn_mr_find_map(struct sn_mr *m, struct device *dev);
+dma_addr_t sn_mr_dma(struct sn_mr *m, struct sn_mr_map *map, u64 address, u32 *max_len);
 
 /* Zero-copy data-plane platform hooks (kernel: ring.c; tests: modeled).
  * sn_data_send_burst queues header-less payload frames for the active SQ op
@@ -465,7 +513,6 @@ void sn_stall_snapshot(struct sn_device *d, struct sn_qp *q, int status);
 bool sn_data_tx_drained(struct sn_link *l);
 void sn_engine_zc_bytes(struct sn_qp *q, u32 bytes);
 int sn_data_rings_start(struct sn_link *l);
-int sn_mr_ensure_mapped(struct sn_device *d, struct sn_mr *m);
 void sn_engine_receive(struct sn_device *d, struct sn_link *l, const void *frame, size_t bytes);
 void sn_engine_progress(struct sn_device *d);
 void sn_engine_reset(struct sn_qp *q);

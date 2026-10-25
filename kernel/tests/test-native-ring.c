@@ -18,6 +18,9 @@ typedef uint64_t dma_addr_t;
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define min3(a, b, c) min(min(a, b), c)
 #define lockdep_assert_held(p) assert(*(p))
+#define ERR_PTR(e) ((void *)(intptr_t)(e))
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 
 struct ring_frame { dma_addr_t buffer_phy; u32 size, flags, sof, eof; };
 struct sn_slot { struct ring_frame frame; bool done, canceled; };
@@ -29,11 +32,15 @@ struct tb_ring {
     struct { dma_addr_t dma; u32 size; } record[256];
     unsigned int recorded;
 };
+struct test_sgt { void *sgl; int orig_nents; };
 struct test_umem {
-    struct { struct { void *sgl; int orig_nents; } sgt; } sgt_append;
+    struct { struct test_sgt sgt; } sgt_append;
 };
+/* One NHI mapping; dev is the MR itself so the sync fake can count. */
+struct sn_mr_map { void *dev; struct test_sgt *sgt; };
 struct sn_mr {
-    void *dmabuf, *map_dev;
+    void *dmabuf;
+    struct sn_mr_map map;
     struct test_umem *umem;
     u64 base, size, fail_address;
     u32 extent;
@@ -43,13 +50,13 @@ struct sn_mr {
 struct sn_link;
 struct sn_device {
     int lock;
-    bool zdata, dead;
+    bool dead, grouped;
     struct sn_link *link;
     u64 tx_frames;
 };
 struct sn_link {
     struct sn_device *device;
-    bool reset_rings;
+    bool reset_rings, zdata, faulted;
     struct tb_ring *data_tx_ring, *data_rx_ring;
     struct sn_slot data_tx[SN_RING_SIZE], data_rx[SN_RING_SIZE];
     unsigned int data_tx_head, data_tx_tail, data_rx_head, data_rx_tail;
@@ -97,15 +104,28 @@ static bool sn_slot_done(struct sn_link *l, struct sn_slot *s)
     if (done) s->done = false;
     return done;
 }
-static int sn_mr_ensure_mapped(struct sn_device *d, struct sn_mr *m)
+static int nhi;	/* the link's NHI, as a device identity */
+static void *sn_link_nhi(struct sn_link *l) { (void)l; return &nhi; }
+static int sn_link_error(struct sn_link *l, int err)
 {
-    assert(d->lock && !core_locked);
-    m->maps++;
-    return m->map_error;
+    if (!l->device->grouped) return err;
+    l->faulted = true;
+    return -EAGAIN;
 }
-static dma_addr_t sn_mr_dma(struct sn_mr *m, u64 address, u32 *max)
+static struct sn_mr_map *sn_mr_mapping(struct sn_link *l, struct sn_mr *m)
 {
-    assert(!core_locked);
+    assert(l->device->lock && !core_locked);
+    m->maps++;
+    return m->map_error ? ERR_PTR(m->map_error) : &m->map;
+}
+static struct sn_mr_map *sn_mr_find_map(struct sn_mr *m, void *dev)
+{
+    assert(dev == &nhi && !core_locked);
+    return &m->map;
+}
+static dma_addr_t sn_mr_dma(struct sn_mr *m, struct sn_mr_map *map, u64 address, u32 *max)
+{
+    assert(!core_locked && map == &m->map);
     assert(address >= m->base && address - m->base < m->size);
     m->lookups++;
     if (m->fail_address && address >= m->fail_address) { *max = 0; return 0; }
@@ -127,11 +147,11 @@ static void init(struct sn_device *d, struct sn_link *l, struct tb_ring *tx, str
     memset(d, 0, sizeof(*d)); memset(l, 0, sizeof(*l));
     memset(tx, 0, sizeof(*tx)); memset(rx, 0, sizeof(*rx));
     memset(m, 0, sizeof(*m));
-    d->lock = 1; d->zdata = true; d->link = l; l->device = d;
+    d->lock = 1; l->zdata = true; d->link = l; l->device = d;
     l->data_tx_ring = tx; l->data_rx_ring = rx;
     tx->running = rx->running = true; tx->tx = true;
     m->base = 0x100000; m->size = 1024 * 1024; m->extent = SN_FRAME;
-    m->map_dev = m; m->umem = &umem;
+    m->map.dev = m; m->map.sgt = &umem.sgt_append.sgt; m->umem = &umem;
 }
 static void check_frames(struct tb_ring *r, struct sn_mr *m, unsigned int n, u32 total)
 {
@@ -314,7 +334,20 @@ static void test_admission_and_gpu(void)
     assert(!offset && !tx.begins);
     struct sn_qp q = {0};
     assert(!sn_zdata_repost(&L, &q) && !rx.begins);
-    puts("ok - data batching preserves admission, cancellation and exporter-owned GPU mappings");
+    /* Grouped: a link failure marks the link for quarantine and reports
+     * -EAGAIN, so the engine waits for the failover instead of failing the QP. */
+    init(&d, &L, &tx, &rx, &m); offset = 0; d.grouped = true;
+    L.data_tx_head = 1; L.data_tx[0].done = L.data_tx[0].canceled = true;
+    assert(sn_data_burst(&L, &m, m.base, SN_FRAME, &offset) == -EAGAIN && L.faulted);
+    assert(sn_data_burst(&L, &m, m.base, SN_FRAME, &offset) == -EAGAIN && !tx.begins);
+    init(&d, &L, &tx, &rx, &m); offset = 0; d.grouped = true; tx.running = false;
+    assert(sn_data_burst(&L, &m, m.base, SN_FRAME, &offset) == -EAGAIN && L.faulted);
+    init(&d, &L, &tx, &rx, &m); d.grouped = true; rx.running = false;
+    struct sn_qp g = { &m, m.base, SN_FRAME };
+    assert(sn_zdata_repost(&L, &g) == -EAGAIN && L.faulted && !L.zdata_posted);
+    init(&d, &L, &tx, &rx, &m); offset = 0; d.grouped = true; L.zdata = false;
+    assert(sn_data_burst(&L, &m, m.base, SN_FRAME, &offset) == -EAGAIN && L.faulted && !m.maps);
+    puts("ok - data batching preserves admission, cancellation and exporter-owned GPU mappings; grouped link failures mark the link and report -EAGAIN");
 }
 int main(void)
 {

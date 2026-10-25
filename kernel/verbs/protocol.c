@@ -184,26 +184,44 @@ static void sn_link_receive_hello(struct sn_device *d, struct sn_link *l,
 	l->peer_zdata = !!(h->total & SN_CAP_ZDATA);
 	l->last_rx_ns = ktime_get_ns();
 }
+/* Another link than l is up. */
+static bool sn_other_link_up(struct sn_device *d, const struct sn_link *l)
+{
+	unsigned int i;
+
+	for (i = 0; i < SN_MAX_LINKS; i++)
+		if (d->links[i] != l && sn_link_up(d->links[i]))
+			return true;
+	return false;
+}
 /* LINK_HELLO every SN_LINK_HELLO_NS, and at once when the recorded peer
  * nonce changes. Not activity: an idle pair must go quiet. */
 static void sn_link_progress(struct sn_device *d, struct sn_link *l, u64 now)
 {
 	struct sn_header h = {0};
-	unsigned int i;
 
 	if (l->lstate == SN_LS_QUARANTINED || !sn_link_local_ready(l))
 		return;
 	/* Silence: no frame of this pairing for SN_LINK_SILENCE_NS of local
-	 * running time. Never the last up link: the QP's own retry budget
-	 * handles a dead last link, and one local stall must not take every
-	 * link down at once. */
-	if (sn_link_up(l) && now - l->last_rx_ns >= SN_LINK_SILENCE_NS) {
-		for (i = 0; i < SN_MAX_LINKS; i++) {
-			if (d->links[i] != l && sn_link_up(d->links[i])) {
-				d->link_silences++;
-				sn_link_quarantine(d, l);
-				return;
-			}
+	 * running time; or control frames queued SN_LINK_TX_STALL_NS with none
+	 * completing, so the peer takes nothing on this link. Never the last up
+	 * link: the QP's own retry budget handles a dead last link, and one
+	 * stall (local, or the peer's on every link at once) must not take every
+	 * link down. */
+	if (sn_link_up(l) && sn_other_link_up(d, l)) {
+		/* Both clocks may be newer than now: frames this pass already
+		 * sent or received stamp them. */
+		if (now >= l->last_rx_ns + SN_LINK_SILENCE_NS) {
+			d->link_silences++;
+			sn_link_quarantine(d, l);
+			return;
+		}
+		/* sn_link_tx_queued() reaps, which may move the clock. */
+		if (now >= l->tx_moved_ns + SN_LINK_TX_STALL_NS && sn_link_tx_queued(l) &&
+		    now >= l->tx_moved_ns + SN_LINK_TX_STALL_NS) {
+			d->link_tx_stalls++;
+			sn_link_quarantine(d, l);
+			return;
 		}
 	}
 	if (!l->hello_due && now < l->next_link_hello)
@@ -1407,8 +1425,19 @@ void sn_engine_progress(struct sn_device *d)
 	 * peer: restart every link's silence measurement. */
 	if (d->last_engine_ns && now - d->last_engine_ns >= SN_PASS_GAP_NS)
 		for (i = 0; i < SN_MAX_LINKS; i++)
-			if (d->links[i]) d->links[i]->last_rx_ns = now;
+			if (d->links[i])
+				d->links[i]->last_rx_ns = d->links[i]->tx_moved_ns = now;
 	d->last_engine_ns = now;
+	/* Links the platform saw fail (grouped only) are quarantined here,
+	 * between engine steps, where the offline suite kills links. */
+	for (i = 0; i < SN_MAX_LINKS && !d->dead; i++) {
+		struct sn_link *x = d->links[i];
+
+		if (x && x->faulted && x->lstate != SN_LS_QUARANTINED) {
+			d->link_faults++;
+			sn_link_quarantine(d, x);
+		}
+	}
 	/* Notices of our quarantined links, on every up link, until acknowledged. */
 	for (i = 0; i < SN_MAX_LINKS; i++) {
 		struct sn_link *x = d->links[i];

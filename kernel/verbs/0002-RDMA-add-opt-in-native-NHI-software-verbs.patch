@@ -502,7 +502,7 @@ diff --git a/drivers/infiniband/hw/strix_nhi/native_order.h b/drivers/infiniband
 new file mode 100644
 --- /dev/null
 +++ b/drivers/infiniband/hw/strix_nhi/native_order.h
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,116 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef STRIX_NHI_NATIVE_ORDER_H
 +#define STRIX_NHI_NATIVE_ORDER_H
@@ -615,6 +615,9 @@ new file mode 100644
 + * is the last; a gap between engine passes this long restarts the clock. */
 +#define SN_LINK_SILENCE_NS	1000000000ULL
 +#define SN_PASS_GAP_NS		50000000ULL
++/* Control TX frames queued this long with none completing: the peer takes
++ * nothing on that link. Same exemptions as silence. */
++#define SN_LINK_TX_STALL_NS	100000000ULL
 +#endif
 diff --git a/drivers/infiniband/hw/strix_nhi/native_platform.h b/drivers/infiniband/hw/strix_nhi/native_platform.h
 new file mode 100644
@@ -638,7 +641,7 @@ diff --git a/drivers/infiniband/hw/strix_nhi/strix_nhi.h b/drivers/infiniband/hw
 new file mode 100644
 --- /dev/null
 +++ b/drivers/infiniband/hw/strix_nhi/strix_nhi.h
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,519 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef STRIX_NHI_H
 +#define STRIX_NHI_H
@@ -692,6 +695,32 @@ new file mode 100644
 +#define SN_ACCESS_FLAGS (IB_ACCESS_LOCAL_WRITE | IB_ACCESS_REMOTE_WRITE | IB_ACCESS_REMOTE_READ)
 +
 +struct sn_device;
++/* One NHI's DMA view of an MR. Zero-copy frames point straight at these
++ * addresses, and each NHI (one per cable on this platform) has its own: a
++ * grouped device bursts an attempt through whichever cable carries it. */
++#define SN_MR_MAPS 2
++struct sn_mr_map {
++	struct device *dev;	/* the NHI (a held reference); NULL: slot free */
++	struct sg_table *sgt;	/* the mapped table */
++	int nents;		/* its DMA-mapped entries */
++	/* CPU MR beyond its first NHI: a copy of the umem's table, because
++	 * dma_map_sg() writes the device's addresses into the entries. */
++	struct sg_table clone;
++	bool cloned;
++	/* GPU MR beyond its first NHI: its own pinned attachment (the first is
++	 * sn_mr::dmabuf). */
++	struct ib_umem_dmabuf *dmabuf;
++	/* Sequential DMA-lookup cursor, mutated only under d->lock. Bursts walk
++	 * an MR forward one frame at a time, so resuming from the last position
++	 * makes each lookup O(1) amortized instead of O(nents). Without it the
++	 * per-frame walk was quadratic over a burst, and because dma_map_sg's
++	 * merged segment count depends on allocation contiguity, throughput came
++	 * out bimodal: ~1100 MiB/s on a freshly allocated contiguous MR vs
++	 * 45-150 MiB/s on a fragmented one with ~2048 segments. */
++	struct scatterlist *cur_sg;
++	unsigned int cur_idx;
++	u64 cur_off;
++};
 +struct sn_mr {
 +	struct ib_mr ib;
 +	struct ib_umem *umem;
@@ -699,21 +728,9 @@ new file mode 100644
 +	u64 base, size, pinned;
 +	u32 access;
 +	unsigned int users;
-+	/* Scatterlist DMA-mapped for the NHI device at registration (zero-copy
-+	 * data-ring frames point directly at these addresses). 0 when unmapped. */
-+	int map_nents;
-+	struct device *map_dev;
-+	/* Sequential DMA-lookup cursor, valid only while map_nents != 0 and
-+	 * mutated only under d->lock. Bursts walk an MR forward one frame at a
-+	 * time, so resuming from the last position makes each lookup O(1)
-+	 * amortized instead of O(map_nents). Without it the per-frame walk was
-+	 * quadratic over a burst, and because dma_map_sg's merged segment count
-+	 * depends on allocation contiguity, throughput came out bimodal:
-+	 * ~1100 MiB/s on a freshly allocated contiguous MR vs 45-150 MiB/s on a
-+	 * fragmented one with ~2048 segments. */
-+	struct scatterlist *cur_sg;
-+	unsigned int cur_idx;
-+	u64 cur_off;
++	/* Per-NHI mappings: made on first zero-copy use for a CPU MR, at
++	 * registration for a GPU MR. Slot 0 maps the umem's own table. */
++	struct sn_mr_map map[SN_MR_MAPS];
 +	/* GPU memory (DMA-BUF) MR: the pinned attachment whose exporter mapping,
 +	 * made for the NHI, the data path uses as is (never re-mapped or synced
 +	 * here), and the CPU mapping the staged paths copy through. NULL for an
@@ -868,10 +885,10 @@ new file mode 100644
 +	bool done, canceled;
 +};
 +/* One Thunderbolt link (one XDomain service, i.e. one cable): its rings,
-+ * slots, HopIDs and path state. A device has exactly one today; rail groups
-+ * (docs/RAIL_GROUP.md) will give a device up to two. Everything here is
-+ * guarded by device->lock, except slot completion flags (ring_lock) and the
-+ * lock-free hints noted below. */
++ * slots, HopIDs and path state. A device has one, or with rail_group up to
++ * SN_MAX_LINKS (docs/RAIL_GROUP.md). Everything here is guarded by
++ * device->lock, except slot completion flags (ring_lock) and the lock-free
++ * hints noted below. */
 +struct sn_link {
 +	struct sn_device *device;
 +	struct tb_service *service;
@@ -905,6 +922,10 @@ new file mode 100644
 +	/* Zero-copy data-plane HopIDs (second path tuple); -1 when unavailable. */
 +	int in_hop2, out_hop2;
 +	bool zc_unavail;
++	/* This link's zero-copy data plane is up (ring.c). */
++	bool zdata;
++	/* Its carrier: thunderbolt-net's, or always up without it. */
++	bool carrier;
 +	bool paths_active, rings_started, rx_primed, net_gone;
 +	/* The data ring pair is started. Like rings_started for the control pair,
 +	 * it makes sn_rings_stop() idempotent: that call is retried while the core
@@ -926,17 +947,29 @@ new file mode 100644
 +	 * other up link until the peer acknowledges it. */
 +	u64 down_n, down_p, next_down;
 +	bool down_pending;
++	/* Grouped only: a link-scoped failure the platform saw (canceled slot,
++	 * failed repost, CRC or overrun, the XDomain going away). The engine
++	 * quarantines the link at the start of its next pass, between steps,
++	 * and sends on it meanwhile report -EAGAIN. */
++	bool faulted;
++	/* When the control TX ring last completed a frame, or last went from
++	 * empty to holding one (SN_LINK_TX_STALL_NS). */
++	u64 tx_moved_ns;
 +};
 +struct sn_device {
 +	struct ib_device ib;
-+	/* The single link of this device (see struct sn_link); links[0] names it
-+	 * too, for the protocol engine, which iterates links[]. */
-+	struct sn_link *link;
++	/* The device's links, in slot order (see struct sn_link). The poller
++	 * reads the array without d->lock; a link is unpublished only while the
++	 * poller is parked. */
 +	struct sn_link *links[SN_MAX_LINKS];
++	/* Grouped (rail_group): link failures quarantine the link and the QP
++	 * carries on over another. Otherwise the device has one link and a link
++	 * failure is the QP's, as before rail groups. */
++	bool grouped;
 +	/* v4: this module instance's token, and the peer's (learned from its
 +	 * first LINK_HELLO; any other later quarantines that link). */
 +	u64 token_hi, token_lo, peer_token_hi, peer_token_lo;
-+	u64 link_quarantines, link_silences, attempts_superseded;
++	u64 link_quarantines, link_silences, attempts_superseded, link_faults, link_tx_stalls;
 +	/* When the engine last ran: a long gap is no evidence of silence. */
 +	u64 last_engine_ns;
 +	/* Serializes uverbs objects, worker copies, admission, and property state,
@@ -957,7 +990,9 @@ new file mode 100644
 +	struct task_struct *thread;
 +	wait_queue_head_t poll_wait;
 +	bool poll_kick;
-+	/* The link's zero-copy data plane is up (set and cleared by ring.c). */
++	/* Some link's zero-copy data plane is up (ring.c, sn_device_ready_update):
++	 * the engine may choose zero-copy. A grouped link is not ready without
++	 * one, so every link an attempt can take has it. */
 +	bool zdata;
 +	/* Latched from the zc_write module parameter when the data plane comes up.
 +	 * A per-device field rather than a global read in protocol.c so the offline
@@ -1075,7 +1110,23 @@ new file mode 100644
 +bool sn_ring_pending(struct sn_device *d);
 +void sn_ring_poll_rearm(struct sn_device *d);
 +void sn_data_receive(struct sn_device *d);
-+dma_addr_t sn_mr_dma(struct sn_mr *m, u64 address, u32 *max_len);
++/* Recompute the device's aggregate readiness, data plane and HELLO caps from
++ * its links (ring.c). */
++void sn_device_ready_update(struct sn_device *d);
++/* A link-scoped failure: grouped, mark the link for quarantine and return
++ * -EAGAIN; otherwise return err (ring.c). */
++int sn_link_error(struct sn_link *l, int err);
++/* The NHI a link's rings DMA through. */
++static inline struct device *sn_link_nhi(const struct sn_link *l)
++{
++	return tb_service_parent(l->service)->tb->nhi->dev;
++}
++/* The MR's mapping for the link's NHI, made on first use for a CPU MR;
++ * ERR_PTR when it has none and cannot get one (mr.c). */
++struct sn_mr_map *sn_mr_mapping(struct sn_link *l, struct sn_mr *m);
++/* The existing mapping for an NHI, or NULL (mr.c). */
++struct sn_mr_map *sn_mr_find_map(struct sn_mr *m, struct device *dev);
++dma_addr_t sn_mr_dma(struct sn_mr *m, struct sn_mr_map *map, u64 address, u32 *max_len);
 +
 +/* Zero-copy data-plane platform hooks (kernel: ring.c; tests: modeled).
 + * sn_data_send_burst queues header-less payload frames for the active SQ op
@@ -1106,7 +1157,6 @@ new file mode 100644
 +bool sn_data_tx_drained(struct sn_link *l);
 +void sn_engine_zc_bytes(struct sn_qp *q, u32 bytes);
 +int sn_data_rings_start(struct sn_link *l);
-+int sn_mr_ensure_mapped(struct sn_device *d, struct sn_mr *m);
 +void sn_engine_receive(struct sn_device *d, struct sn_link *l, const void *frame, size_t bytes);
 +void sn_engine_progress(struct sn_device *d);
 +void sn_engine_reset(struct sn_qp *q);
@@ -1115,7 +1165,7 @@ diff --git a/drivers/infiniband/hw/strix_nhi/main.c b/drivers/infiniband/hw/stri
 new file mode 100644
 --- /dev/null
 +++ b/drivers/infiniband/hw/strix_nhi/main.c
-@@ -0,0 +1,770 @@
+@@ -0,0 +1,820 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include <linux/etherdevice.h>
 +#include <linux/delay.h>
@@ -1361,7 +1411,6 @@ new file mode 100644
 +}
 +static int sn_refresh(struct sn_link *l)
 +{
-+	struct sn_device *d = l->device;
 +	struct tb_xdomain *xd = tb_service_parent(l->service);
 +	u64 hop;
 +	int ret;
@@ -1387,10 +1436,10 @@ new file mode 100644
 +	}
 +	/* A quarantined link is never restarted in place (v4); it rejoins only
 +	 * when its service is re-probed. */
-+	if (!l->rings_started && d->ready.carrier && l->lstate != SN_LS_QUARANTINED)
++	if (!l->rings_started && l->carrier && l->lstate != SN_LS_QUARANTINED)
 +		return sn_rings_start(l);
 +	/* Retry a pending data-tuple enable after an earlier busy core. */
-+	if (l->rings_started && !d->zdata && !l->zc_unavail && l->data_tx_ring) {
++	if (l->rings_started && !l->zdata && !l->zc_unavail && l->data_tx_ring) {
 +		ret = sn_data_rings_start(l);
 +		if (ret == -ENOMEM)
 +			l->zc_unavail = true;
@@ -1399,14 +1448,57 @@ new file mode 100644
 +	}
 +	return 0;
 +}
++/* One link's maintenance: carrier, ring (re)start, rendezvous publish. Alone,
++ * a link failure is the device's, as before rail groups; grouped, it marks
++ * the link for quarantine and the device lives on its other link. */
++static void sn_link_maintain(struct sn_device *d, struct sn_link *l)
++{
++	struct tb_xdomain *xd = tb_service_parent(l->service);
++	bool stopping;
++	int ret = 0;
++
++	/* TB-IP is optional: without it the wire handshake alone proves link and
++	 * peer liveness (the XDomain's existence means the link enumerated). */
++	l->carrier = l->netdev ? netif_running(l->netdev) && netif_carrier_ok(l->netdev) : true;
++	sn_device_ready_update(d);
++	/* Latch even a down/up event entirely between worker passes. Do not
++	 * overwrite the loss with current carrier and reuse the old DMA paths. */
++	if (l->reset_rings) {
++		ret = sn_rings_stop(l);
++		if (!ret) l->reset_rings = false;
++	}
++	if (!ret) ret = sn_refresh(l);
++	stopping = smp_load_acquire(&xd->native_dma_stopping);
++	if (d->grouped) {
++		if (((ret && ret != -EAGAIN) || stopping || READ_ONCE(xd->is_unplugged)) &&
++		    l->lstate != SN_LS_QUARANTINED)
++			l->faulted = true;
++	} else {
++		if (ret) {
++			d->ready.peer_ready = 0;
++			if (d->qp && d->qp->bound) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
++		}
++		if ((ret != -EAGAIN && ret) || l->net_gone || stopping) {
++			d->dead = true;
++			if (d->qp) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
++		}
++	}
++	/* Static rendezvous is a one-shot immediate; retry until the core takes it. */
++	if (!l->static_published) {
++		ret = sn_publish(l);
++		if (!ret) l->static_published = true;
++		else if (ret != -EAGAIN)
++			pr_notice_ratelimited("strix_nhi: static rendezvous publish failed: %d\n", ret);
++	}
++}
 +/* One maintenance + drain pass. Returns true while the link is still busy, so
 + * the poller re-passes immediately instead of sleeping. */
 +static bool sn_pass(struct sn_device *d)
 +{
-+	struct sn_link *l = d->link;
 +	bool active, was_active, progress;
 +	unsigned long long rx0, tx0;
-+	int ret, budget;
++	unsigned int i;
++	int budget;
 +
 +	mutex_lock(&d->lock);
 +	if (d->dead) { mutex_unlock(&d->lock); return false; }
@@ -1419,36 +1511,16 @@ new file mode 100644
 +		d->last_pass_ns = now;
 +	}
 +	was_active = sn_ready(&d->ready);
-+	/* TB-IP is optional: without it the wire handshake alone proves link and
-+	 * peer liveness (the XDomain's existence means the link enumerated). */
-+	d->ready.carrier = l->netdev ? netif_running(l->netdev) && netif_carrier_ok(l->netdev) : true;
-+	ret = 0;
-+	/* Latch even a down/up event entirely between worker passes. Do not
-+	 * overwrite the loss with current carrier and reuse the old DMA paths. */
-+	if (l->reset_rings) {
-+		ret = sn_rings_stop(l);
-+		if (!ret) l->reset_rings = false;
-+	}
-+	if (!ret) ret = sn_refresh(l);
-+	if (ret) {
-+		d->ready.peer_ready = 0;
-+		if (d->qp && d->qp->bound) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
-+	}
-+	if ((ret != -EAGAIN && ret) || l->net_gone ||
-+	    smp_load_acquire(&tb_service_parent(l->service)->native_dma_stopping)) {
-+		d->dead = true;
-+		if (d->qp) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
-+	}
-+	/* Static rendezvous is a one-shot immediate; retry until the core takes it. */
-+	if (!l->static_published) {
-+		ret = sn_publish(l);
-+		if (!ret) l->static_published = true;
-+		else if (ret != -EAGAIN)
-+			pr_notice_ratelimited("strix_nhi: static rendezvous publish failed: %d\n", ret);
-+	}
++	for (i = 0; i < SN_MAX_LINKS; i++)
++		if (d->links[i])
++			sn_link_maintain(d, d->links[i]);
 +	active = !d->dead && sn_ready(&d->ready);
-+	if ((!d->ready.carrier || d->dead) && l->tx_ring)
-+		sn_rings_stop(l);
++	for (i = 0; i < SN_MAX_LINKS; i++) {
++		struct sn_link *l = d->links[i];
++
++		if (l && (!l->carrier || d->dead) && l->tx_ring)
++			sn_rings_stop(l);
++	}
 +	/* Drain-until-idle with a bounded budget, then release the lock so uverbs
 +	 * (poll_cq etc.) gets in during sustained bursts. Bursts reschedule at
 +	 * zero delay; idle work falls through to the bounded spin below. */
@@ -1475,6 +1547,34 @@ new file mode 100644
 +	if (READ_ONCE(d->dead)) return false;
 +	return progress;
 +}
++/* Lock-free hints for the poller, which alone runs them and is parked while a
++ * link is unpublished: control frames queued on any link, and the most recent
++ * control transmit on any. */
++static bool sn_control_pending(struct sn_device *d)
++{
++	unsigned int i;
++
++	for (i = 0; i < SN_MAX_LINKS; i++) {
++		struct sn_link *l = READ_ONCE(d->links[i]);
++
++		if (l && READ_ONCE(l->control_count))
++			return true;
++	}
++	return false;
++}
++static u64 sn_last_tx_ns(struct sn_device *d)
++{
++	unsigned int i;
++	u64 last = 0;
++
++	for (i = 0; i < SN_MAX_LINKS; i++) {
++		struct sn_link *l = READ_ONCE(d->links[i]);
++
++		if (l)
++			last = max(last, READ_ONCE(l->last_tx_ns));
++	}
++	return last;
++}
 +/* Resident poller (NAPI-shaped, but in process context so the pass may keep
 + * taking d->lock for the CQ and control-ring work).
 + *
@@ -1496,8 +1596,7 @@ new file mode 100644
 +
 +	while (!kthread_should_stop()) {
 +		bool kick = READ_ONCE(d->poll_kick);
-+		bool pending = kick || sn_ring_pending(d) ||
-+			       READ_ONCE(d->link->control_count);
++		bool pending = kick || sn_ring_pending(d) || sn_control_pending(d);
 +
 +		if (pending || maintenance) {
 +			/* Consume the latch only when this pass acts on it. Clearing it
@@ -1526,7 +1625,7 @@ new file mode 100644
 +			u64 now = ktime_get_ns();
 +
 +			if (ka && sn_ready(&d->ready) && !READ_ONCE(d->keepalive_due) &&
-+			    now - READ_ONCE(d->link->last_tx_ns) >= (u64)ka * 1000 &&
++			    now - sn_last_tx_ns(d) >= (u64)ka * 1000 &&
 +			    now - READ_ONCE(d->last_activity_ns) <
 +				    (u64)READ_ONCE(keepalive_window_us) * 1000) {
 +				WRITE_ONCE(d->keepalive_due, true);
@@ -1562,7 +1661,7 @@ new file mode 100644
 +		 * device exists (it did with wait_event_timeout). */
 +		wait_event_idle_timeout(d->poll_wait,
 +			READ_ONCE(d->poll_kick) || sn_ring_pending(d) ||
-+			READ_ONCE(d->link->control_count) ||
++			sn_control_pending(d) ||
 +			READ_ONCE(d->dead) || kthread_should_stop(),
 +			msecs_to_jiffies(1));
 +		/* Attribute the wake: the latch is only set by sn_schedule, so a
@@ -1614,13 +1713,14 @@ new file mode 100644
 +	if (event == NETDEV_UNREGISTER) ib_device_set_netdev(&d->ib, NULL, 1);
 +	mutex_lock(&d->lock);
 +	if (event == NETDEV_UNREGISTER || event == NETDEV_DOWN || !netif_carrier_ok(netdev)) {
-+		if (d->ready.carrier) {
++		if (l->carrier) {
 +			do { d->ready.local_epoch = get_random_u64(); } while (!d->ready.local_epoch);
 +			d->ready.local_echo = d->ready.peer_echo = 0;
 +			d->ready.peer_ready = 0;
 +			d->next_hello = 0;
 +		}
-+		d->ready.carrier = 0;
++		l->carrier = false;
++		sn_device_ready_update(d);
 +		l->reset_rings = true;
 +		if (event == NETDEV_UNREGISTER) { l->net_gone = true; l->netdev = NULL; }
 +		sn_control_clear(d);
@@ -1649,7 +1749,7 @@ new file mode 100644
 +	if (!l) { dev_put(netdev); return -ENOMEM; }
 +	d = ib_alloc_device(sn_device, ib);
 +	if (!d) { dev_put(netdev); kfree(l); return -ENOMEM; }
-+	d->link = l; l->device = d; d->links[0] = l;
++	l->device = d; d->links[0] = l;
 +	d->token_hi = sn_token_hi; d->token_lo = sn_token_lo;
 +	/* This link incarnation: lives as long as the service stays bound. */
 +	do { l->nonce = get_random_u64(); } while (!l->nonce);
@@ -1890,7 +1990,7 @@ diff --git a/drivers/infiniband/hw/strix_nhi/ring.c b/drivers/infiniband/hw/stri
 new file mode 100644
 --- /dev/null
 +++ b/drivers/infiniband/hw/strix_nhi/ring.c
-@@ -0,0 +1,750 @@
+@@ -0,0 +1,874 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include <linux/dma-mapping.h>
 +#include "strix_nhi.h"
@@ -1959,13 +2059,17 @@ new file mode 100644
 + * before the unmask. */
 +void sn_ring_poll_rearm(struct sn_device *d)
 +{
-+	struct sn_link *l = d->link;
++	unsigned int i;
 +
-+	if (!READ_ONCE(l->rings_started) || !l->rx_ring || !l->rx_polling ||
-+	    !READ_ONCE(l->rx_poll_masked))
-+		return;
-+	WRITE_ONCE(l->rx_poll_masked, false);
-+	tb_ring_poll_complete(l->rx_ring);
++	for (i = 0; i < SN_MAX_LINKS; i++) {
++		struct sn_link *l = READ_ONCE(d->links[i]);
++
++		if (!l || !READ_ONCE(l->rings_started) || !l->rx_ring ||
++		    !l->rx_polling || !READ_ONCE(l->rx_poll_masked))
++			continue;
++		WRITE_ONCE(l->rx_poll_masked, false);
++		tb_ring_poll_complete(l->rx_ring);
++	}
 +}
 +/* Advisory scheduling hint only, so it must be lock-free. The poller peeks
 + * roughly once per microsecond while cold; taking ring_lock that often
@@ -1978,26 +2082,65 @@ new file mode 100644
 +{
 +	return READ_ONCE(s->done);
 +}
-+/* Lock-free hint for the idle spin: any completed ring work pending? */
++/* Lock-free hint for the idle spin: any completed ring work pending? Runs only
++ * in the poller, which is parked while a link is unpublished. */
 +bool sn_ring_pending(struct sn_device *d)
 +{
-+	struct sn_link *l = d->link;
++	unsigned int i;
 +
-+	if (!READ_ONCE(l->rings_started))
-+		return false;
-+	sn_ring_reap(l);
-+	/* Only RX completions are latency-critical pending work. A completed TX
-+	 * slot is bookkeeping: the send path reaps it before it needs the space.
-+	 * Treating it as pending would pin the poller between sends. */
-+	if (sn_slot_peek(&l->rx[l->rx_tail % SN_RING_SIZE]))
-+		return true;
-+	/* The zero-copy burst path lands on the second ring pair; the poller
-+	 * must see it too or it sleeps mid-burst and pays a wake-up per frame.
-+	 * Both are hints: a stale read only costs one callback-driven wake. */
-+	if (READ_ONCE(d->zdata) && l->data_rx_tail != l->data_rx_head &&
-+	    sn_slot_peek(&l->data_rx[l->data_rx_tail % SN_RING_SIZE]))
-+		return true;
++	for (i = 0; i < SN_MAX_LINKS; i++) {
++		struct sn_link *l = READ_ONCE(d->links[i]);
++
++		if (!l || !READ_ONCE(l->rings_started))
++			continue;
++		sn_ring_reap(l);
++		/* Only RX completions are latency-critical pending work. A
++		 * completed TX slot is bookkeeping: the send path reaps it before
++		 * it needs the space. Treating it as pending would pin the poller
++		 * between sends. */
++		if (sn_slot_peek(&l->rx[l->rx_tail % SN_RING_SIZE]))
++			return true;
++		/* The zero-copy burst path lands on the second ring pair; the
++		 * poller must see it too or it sleeps mid-burst and pays a wake-up
++		 * per frame. Both are hints: a stale read only costs one
++		 * callback-driven wake. */
++		if (READ_ONCE(l->zdata) && l->data_rx_tail != l->data_rx_head &&
++		    sn_slot_peek(&l->data_rx[l->data_rx_tail % SN_RING_SIZE]))
++			return true;
++	}
 +	return false;
++}
++/* Aggregate readiness: the device can carry the session while some link can.
++ * Each engine send still checks its own link (sn_link_local_ready). Alone,
++ * these are exactly the link's flags. */
++void sn_device_ready_update(struct sn_device *d)
++{
++	unsigned int i, primed = 0, started = 0, paths = 0, carrier = 0;
++	bool zdata = false;
++
++	for (i = 0; i < SN_MAX_LINKS; i++) {
++		struct sn_link *l = d->links[i];
++
++		if (!l)
++			continue;
++		primed |= l->rx_primed; started |= l->rings_started;
++		paths |= l->paths_active; carrier |= l->carrier;
++		zdata |= l->zdata;
++	}
++	d->ready.rx_primed = primed; d->ready.rings_started = started;
++	d->ready.paths_active = paths; d->ready.carrier = carrier;
++	WRITE_ONCE(d->zdata, zdata);
++	/* The kill-switches are read-only parameters, latched with the plane. */
++	d->zc_write = zdata && sn_zc_write;
++	d->zc_read = zdata && sn_zc_read;
++	d->caps = SN_CAPS_V1 | (zdata ? SN_CAP_ZDATA : 0);
++}
++int sn_link_error(struct sn_link *l, int err)
++{
++	if (!l->device->grouped)
++		return err;
++	l->faulted = true;
++	return -EAGAIN;
 +}
 +
 +/* ---- Zero-copy data plane: header-less payload frames over a second ring
@@ -2023,7 +2166,7 @@ new file mode 100644
 +	int ret;
 +
 +	lockdep_assert_held(&d->lock);
-+	if (d->zdata)
++	if (l->zdata)
 +		return 0;
 +	if (l->out_hop2 < 0 || l->in_hop2 < 0)
 +		return -ENOMEM;
@@ -2067,10 +2210,8 @@ new file mode 100644
 +		return -ENOMEM;
 +	if (ret)
 +		return ret;	/* EAGAIN retries next pass; rings stay allocated. */
-+	d->zdata = true;
-+	d->zc_write = sn_zc_write;
-+	d->zc_read = sn_zc_read;
-+	d->caps = SN_CAPS_V1 | SN_CAP_ZDATA;
++	l->zdata = true;
++	sn_device_ready_update(d);
 +	return 0;
 +}
 +static int sn_slots_alloc(struct sn_link *l, struct tb_ring *r, struct sn_slot *slots)
@@ -2149,7 +2290,7 @@ new file mode 100644
 +				     l->in_hop, l->rx_ring->hop);
 +	if (ret) goto fail;
 +	l->paths_active = true;
-+	d->ready.rx_primed = d->ready.rings_started = d->ready.paths_active = 1;
++	sn_device_ready_update(d);
 +	/* The zero-copy data plane starts with the control rings so the HELLO
 +	 * capabilities advertise the actual local state from the first frame.
 +	 * Missing second HopID/tuple slot keeps the driver staged-only. */
@@ -2170,9 +2311,9 @@ new file mode 100644
 +void sn_peer_version_mismatch(struct sn_device *d, unsigned int version)
 +{
 +	if (d->version_mismatch == 1)
-+		dev_warn(&d->link->service->dev,
-+			 "strix_nhi: peer speaks wire version %u, this build speaks %u; refusing the session\n",
-+			 version, SN_VERSION);
++		ibdev_warn(&d->ib,
++			   "strix_nhi: peer speaks wire version %u, this build speaks %u; refusing the session\n",
++			   version, SN_VERSION);
 +}
 +int sn_rings_stop(struct sn_link *l)
 +{
@@ -2180,7 +2321,6 @@ new file mode 100644
 +	struct tb_xdomain *xd = tb_service_parent(l->service);
 +	int ret;
 +
-+	d->ready.paths_active = d->ready.rings_started = d->ready.rx_primed = 0;
 +	/* No peer close packet. tb_ring_stop disables local DMA and synchronously
 +	 * joins cancellation callbacks. Only then may staging memory be freed. */
 +	/* Stop each pair only while it runs: this is retried on EAGAIN below (from
@@ -2197,6 +2337,8 @@ new file mode 100644
 +		tb_ring_stop(l->rx_ring);
 +		l->rings_started = false;
 +	}
++	l->zdata = false;
++	sn_device_ready_update(d);
 +	if (l->paths_active) {
 +		ret = tb_xdomain_try_disable_native_paths(xd);
 +		/* Core owns the exact admitted tuple. EAGAIN retains EVERY ring,
@@ -2206,12 +2348,9 @@ new file mode 100644
 +	}
 +	if (l->data_tx_ring) { tb_ring_free(l->data_tx_ring); l->data_tx_ring = NULL; }
 +	if (l->data_rx_ring) { tb_ring_free(l->data_rx_ring); l->data_rx_ring = NULL; }
-+	d->zdata = false;
-+	d->zc_write = false;
-+	d->zc_read = false;
-+	d->caps = SN_CAPS_V1;
 +	l->data_tx_head = l->data_tx_tail = l->data_rx_head = l->data_rx_tail = 0;
 +	l->rx_primed = false;
++	sn_device_ready_update(d);
 +	sn_slots_free(l->tx_ring, l->tx);
 +	sn_slots_free(l->rx_ring, l->rx);
 +	if (l->tx_ring) tb_ring_free(l->tx_ring);
@@ -2225,7 +2364,9 @@ new file mode 100644
 +{
 +	return l && l->rings_started && l->paths_active && l->rx_primed &&
 +	       !l->reset_rings && l->lstate != SN_LS_QUARANTINED &&
-+	       !l->device->dead && l->device->ready.carrier;
++	       !l->device->dead && l->carrier &&
++	       /* Grouped, every link an attempt may take runs the data plane. */
++	       (l->zdata || !l->device->grouped);
 +}
 +/* Quarantine (protocol.c): stop the link's rings. tb_ring_stop() disables the
 + * ring and joins its callbacks, so no DMA from this incarnation lands after
@@ -2246,10 +2387,8 @@ new file mode 100644
 +		tb_ring_stop(l->rx_ring);
 +		l->rings_started = false;
 +	}
-+	if (d->link == l) {
-+		d->zdata = false;
-+		d->ready.rings_started = 0;
-+	}
++	l->zdata = false;
++	sn_device_ready_update(d);
 +}
 +int sn_link_send(struct sn_link *l, struct sn_header *h, const void *payload, bool control)
 +{
@@ -2266,10 +2405,15 @@ new file mode 100644
 +	lockdep_assert_held(&d->lock);
 +	if (!sn_link_local_ready(l))
 +		return -ENOLINK;
-+	if (d->dead || l->reset_rings ||
-+	    smp_load_acquire(&tb_service_parent(l->service)->native_dma_stopping) ||
-+	    READ_ONCE(tb_service_parent(l->service)->is_unplugged))
++	/* Marked for quarantine at the engine's next pass: nothing more goes
++	 * out on it, and the caller waits rather than failing the QP. */
++	if (l->faulted)
++		return -EAGAIN;
++	if (d->dead || l->reset_rings)
 +		return -ENOLINK;
++	if (smp_load_acquire(&tb_service_parent(l->service)->native_dma_stopping) ||
++	    READ_ONCE(tb_service_parent(l->service)->is_unplugged))
++		return sn_link_error(l, -ENOLINK);
 +	/* Link frames need only the link; session handshake frames local paths;
 +	 * everything else the fully established reciprocal session. */
 +	if (!link && (hs ? !sn_local_ready(&d->ready) : !sn_ready(&d->ready)))
@@ -2278,8 +2422,9 @@ new file mode 100644
 +	while (l->tx_head != l->tx_tail &&
 +	       sn_slot_done(l, &l->tx[l->tx_tail % SN_RING_SIZE])) {
 +		if (l->tx[l->tx_tail % SN_RING_SIZE].canceled)
-+			return -EIO;
++			return sn_link_error(l, -EIO);
 +		l->tx_tail++;
++		l->tx_moved_ns = ktime_get_ns();
 +	}
 +	if (l->tx_head - l->tx_tail >= limit)
 +		return -EAGAIN;
@@ -2297,31 +2442,38 @@ new file mode 100644
 +	if (!ret) {
 +		u64 now = ktime_get_ns();
 +
++		if (l->tx_head == l->tx_tail)
++			l->tx_moved_ns = now;	/* the stall clock starts now */
 +		l->tx_head++; d->tx_frames++;
 +		WRITE_ONCE(l->last_tx_ns, now);
 +		/* Keepalives and handshakes are not traffic: an idle pair goes
 +		 * quiet (round nineteen, and v4's periodic LINK_HELLO). */
 +		if (h->opcode != SN_CREDIT && !link && !hs)
 +			WRITE_ONCE(d->last_activity_ns, now);
++		return 0;
 +	}
-+	return ret;
++	return sn_link_error(l, ret);
 +}
 +unsigned int sn_link_tx_queued(struct sn_link *l)
 +{
 +	lockdep_assert_held(&l->device->lock);
 +	while (l->tx_head != l->tx_tail &&
 +	       sn_slot_done(l, &l->tx[l->tx_tail % SN_RING_SIZE]) &&
-+	       !l->tx[l->tx_tail % SN_RING_SIZE].canceled)
++	       !l->tx[l->tx_tail % SN_RING_SIZE].canceled) {
 +		l->tx_tail++;
++		l->tx_moved_ns = ktime_get_ns();
++	}
 +	return l->tx_head - l->tx_tail;
 +}
-+void sn_ring_receive(struct sn_device *d)
++/* One link's control RX: hand every completed frame to the engine and repost
++ * its slot. Grouped, a damaged frame or a failed repost marks the link for
++ * quarantine and stops its harvest; alone, a damaged frame is dropped and a
++ * failed repost fails the QP, as before rail groups. */
++static void sn_link_receive(struct sn_device *d, struct sn_link *l)
 +{
-+	struct sn_link *l = d->link;
 +	int i;
 +
-+	lockdep_assert_held(&d->lock);
-+	if (!l->rings_started || d->dead)
++	if (!l->rings_started || l->faulted)
 +		return;
 +	sn_ring_reap(l);
 +	for (i = 0; i < SN_RING_SIZE; i++) {
@@ -2334,11 +2486,29 @@ new file mode 100644
 +		d->rx_frames++;
 +		if (!(s->frame.flags & (RING_DESC_CRC_ERROR | RING_DESC_BUFFER_OVERRUN)))
 +			sn_engine_receive(d, l, s->buffer, tb_ring_frame_size(&s->frame));
++		else if (d->grouped)
++			l->faulted = true;
 +		s->frame.size = 0;
 +		s->frame.flags = 0;
-+		if (tb_ring_rx(l->rx_ring, &s->frame) && d->qp)
-+			sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
++		if (tb_ring_rx(l->rx_ring, &s->frame)) {
++			if (d->grouped)
++				l->faulted = true;
++			else if (d->qp)
++				sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
++		}
++		/* The engine may have quarantined it, or we just marked it. */
++		if (l->faulted || !l->rings_started)
++			break;
 +	}
++}
++void sn_ring_receive(struct sn_device *d)
++{
++	unsigned int i;
++
++	lockdep_assert_held(&d->lock);
++	for (i = 0; i < SN_MAX_LINKS && !d->dead; i++)
++		if (d->links[i])
++			sn_link_receive(d, d->links[i]);
 +}
 +/* Bound the IRQ-disabled core-ring section; DMA lookups and slot preparation
 + * happen before it. One trailing doorbell per batch instead of per frame. */
@@ -2369,6 +2539,7 @@ new file mode 100644
 +			 u32 total, u32 *offset)
 +{
 +	struct sn_device *d;
++	struct sn_mr_map *map;
 +	int ret;
 +
 +	if (!l)
@@ -2376,19 +2547,23 @@ new file mode 100644
 +	d = l->device;
 +
 +	lockdep_assert_held(&d->lock);
-+	if (!d->zdata || d->dead || l->reset_rings)
++	if (d->dead)
 +		return -ENOLINK;
-+	ret = sn_mr_ensure_mapped(d, mr);
-+	if (ret)
-+		return ret;
++	if (l->faulted)
++		return -EAGAIN;
++	if (!l->zdata || l->reset_rings)
++		return sn_link_error(l, -ENOLINK);
++	map = sn_mr_mapping(l, mr);
++	if (IS_ERR(map))
++		return PTR_ERR(map);
 +	/* A GPU MR's mapping belongs to its exporter; never sync it here. */
 +	if (!mr->dmabuf)
-+		dma_sync_sg_for_device(mr->map_dev, mr->umem->sgt_append.sgt.sgl,
-+			mr->umem->sgt_append.sgt.orig_nents, DMA_TO_DEVICE);
++		dma_sync_sg_for_device(map->dev, map->sgt->sgl,
++			map->sgt->orig_nents, DMA_TO_DEVICE);
 +	while (l->data_tx_head != l->data_tx_tail &&
 +	       sn_slot_done(l, &l->data_tx[l->data_tx_tail % SN_RING_SIZE])) {
 +		if (l->data_tx[l->data_tx_tail % SN_RING_SIZE].canceled)
-+			return -EIO;
++			return sn_link_error(l, -EIO);
 +		l->data_tx_tail++;
 +	}
 +	while (*offset < total) {
@@ -2401,7 +2576,7 @@ new file mode 100644
 +			dma_addr_t dma;
 +			u32 max, size;
 +
-+			dma = sn_mr_dma(mr, address + *offset + bytes, &max);
++			dma = sn_mr_dma(mr, map, address + *offset + bytes, &max);
 +			if (!dma || !max)
 +				return -EFAULT;
 +			size = min3(max, (u32)SN_FRAME, total - *offset - bytes);
@@ -2419,7 +2594,7 @@ new file mode 100644
 +			return -EAGAIN;
 +		ret = sn_data_enqueue(l->data_tx_ring, l->data_tx, l->data_tx_head, count);
 +		if (ret)
-+			return ret;
++			return sn_link_error(l, ret);
 +		l->data_tx_head += count;
 +		d->tx_frames += count;
 +		*offset += bytes;
@@ -2452,9 +2627,15 @@ new file mode 100644
 + * count lands. */
 +static int sn_zdata_repost(struct sn_link *l, struct sn_qp *q)
 +{
++	struct sn_mr_map *map;
++
 +	lockdep_assert_held(&l->device->lock);
 +	if (!q->zc_mr)
 +		return 0;
++	/* Mapped for this link's NHI when the landing was armed. */
++	map = sn_mr_find_map(q->zc_mr, sn_link_nhi(l));
++	if (!map)
++		return -EFAULT;
 +	while (l->zdata_posted < q->zc_total &&
 +	       l->data_rx_head - l->data_rx_tail < SN_RING_SIZE - 1) {
 +		unsigned int count = 0;
@@ -2467,7 +2648,7 @@ new file mode 100644
 +			dma_addr_t dma;
 +			u32 max, size;
 +
-+			dma = sn_mr_dma(q->zc_mr, q->zc_address + l->zdata_posted + bytes, &max);
++			dma = sn_mr_dma(q->zc_mr, map, q->zc_address + l->zdata_posted + bytes, &max);
 +			if (!dma || !max)
 +				return -EFAULT;
 +			size = min3(max, (u32)SN_FRAME, q->zc_total - l->zdata_posted - bytes);
@@ -2481,7 +2662,7 @@ new file mode 100644
 +		}
 +		ret = sn_data_enqueue(l->data_rx_ring, l->data_rx, l->data_rx_head, count);
 +		if (ret)
-+			return ret;
++			return sn_link_error(l, ret);
 +		l->data_rx_head += count;
 +		l->zdata_posted += bytes;
 +	}
@@ -2506,6 +2687,7 @@ new file mode 100644
 +}
 +int sn_data_recv_start(struct sn_link *l, struct sn_qp *q)
 +{
++	struct sn_mr_map *map;
 +	struct sn_device *d;
 +	int ret;
 +
@@ -2513,14 +2695,18 @@ new file mode 100644
 +		return -EINVAL;
 +	d = l->device;
 +	lockdep_assert_held(&d->lock);
-+	ret = sn_mr_ensure_mapped(d, q->zc_mr);
-+	if (ret)
-+		return ret;
++	map = sn_mr_mapping(l, q->zc_mr);
++	if (IS_ERR(map))
++		return PTR_ERR(map);
 +	if (!q->zc_mr->dmabuf)
-+		dma_sync_sg_for_device(q->zc_mr->map_dev, q->zc_mr->umem->sgt_append.sgt.sgl,
-+			q->zc_mr->umem->sgt_append.sgt.orig_nents, DMA_FROM_DEVICE);
++		dma_sync_sg_for_device(map->dev, map->sgt->sgl,
++			map->sgt->orig_nents, DMA_FROM_DEVICE);
 +	l->zdata_posted = 0;
-+	return sn_zdata_repost(l, q);
++	ret = sn_zdata_repost(l, q);
++	/* Grouped, a link that failed while arming is quarantined at the next
++	 * pass, which abandons this landing and restarts the attempt; the
++	 * QP is not the link's to fail. */
++	return l->faulted ? 0 : ret;
 +}
 +/* Abort any in-progress zero-copy burst: stop+start both data rings (stop
 + * synchronously joins the cancellation callbacks), drain every completed /
@@ -2530,29 +2716,50 @@ new file mode 100644
 + * deadlock every subsequent burst. */
 +void sn_data_abort(struct sn_device *d)
 +{
-+	struct sn_link *l = d->link;
++	unsigned int i;
 +
 +	lockdep_assert_held(&d->lock);
-+	if (!d->zdata || !l->data_rx_ring || !l->data_tx_ring)
-+		return;
-+	d->zc_aborts++;
-+	tb_ring_stop(l->data_tx_ring);
-+	tb_ring_start(l->data_tx_ring);
-+	tb_ring_stop(l->data_rx_ring);
-+	tb_ring_start(l->data_rx_ring);
-+	while (l->data_tx_tail != l->data_tx_head &&
-+	       sn_slot_done(l, &l->data_tx[l->data_tx_tail % SN_RING_SIZE]))
-+		l->data_tx_tail++;
-+	while (l->data_rx_tail != l->data_rx_head &&
-+	       sn_slot_done(l, &l->data_rx[l->data_rx_tail % SN_RING_SIZE]))
-+		l->data_rx_tail++;
-+	l->data_tx_head = l->data_tx_tail;
-+	l->data_rx_head = l->data_rx_tail;
-+	l->zdata_posted = 0;
++	/* Every link whose data plane runs; a quarantined link's rings are
++	 * stopped for good and never restarted here. */
++	for (i = 0; i < SN_MAX_LINKS; i++) {
++		struct sn_link *l = d->links[i];
++
++		if (!l || !l->zdata || !l->data_rx_ring || !l->data_tx_ring)
++			continue;
++		d->zc_aborts++;
++		tb_ring_stop(l->data_tx_ring);
++		tb_ring_start(l->data_tx_ring);
++		tb_ring_stop(l->data_rx_ring);
++		tb_ring_start(l->data_rx_ring);
++		while (l->data_tx_tail != l->data_tx_head &&
++		       sn_slot_done(l, &l->data_tx[l->data_tx_tail % SN_RING_SIZE]))
++			l->data_tx_tail++;
++		while (l->data_rx_tail != l->data_rx_head &&
++		       sn_slot_done(l, &l->data_rx[l->data_rx_tail % SN_RING_SIZE]))
++			l->data_rx_tail++;
++		l->data_tx_head = l->data_tx_tail;
++		l->data_rx_head = l->data_rx_tail;
++		l->zdata_posted = 0;
++	}
++}
++/* The link a snapshot describes: the QP's landing or attempt link, else the
++ * first the device has. */
++static struct sn_link *sn_snap_link(struct sn_device *d, struct sn_qp *q)
++{
++	unsigned int i;
++
++	if (q && q->zc_link)
++		return q->zc_link;
++	if (q && q->tx_link)
++		return q->tx_link;
++	for (i = 0; i < SN_MAX_LINKS; i++)
++		if (d->links[i])
++			return d->links[i];
++	return NULL;
 +}
 +void sn_stall_snapshot(struct sn_device *d, struct sn_qp *q, int status)
 +{
-+	struct sn_link *l = d->link;
++	struct sn_link *l = sn_snap_link(d, q);
 +	struct sn_stall_snap *s = status == SN_SNAP_BURST ? &d->snap_burst :
 +				  status < 0 ? &d->snap_tmo :
 +				  status ? &d->snap_err : &d->snap_drain;
@@ -2566,9 +2773,11 @@ new file mode 100644
 +	s->count = count; s->at_ns = now; s->status = status;
 +	s->since_land_ns = d->last_land_ns ? now - d->last_land_ns : 0;
 +	s->max_pass_gap_ns = d->max_pass_gap_ns;
-+	s->data_tx_head = l->data_tx_head; s->data_tx_tail = l->data_tx_tail;
-+	s->data_rx_head = l->data_rx_head; s->data_rx_tail = l->data_rx_tail;
-+	s->zdata_posted = l->zdata_posted;
++	if (l) {
++		s->data_tx_head = l->data_tx_head; s->data_tx_tail = l->data_tx_tail;
++		s->data_rx_head = l->data_rx_head; s->data_rx_tail = l->data_rx_tail;
++		s->zdata_posted = l->zdata_posted;
++	}
 +	if (q) {
 +		s->qp = true;
 +		s->zc_received = q->zc_received; s->zc_total = q->zc_total;
@@ -2580,17 +2789,16 @@ new file mode 100644
 +		s->response_fallback = q->response_fallback;
 +		s->response_offset = q->response_offset;
 +	}
-+	rings = d->zdata && !d->dead && l->data_tx_ring && l->data_rx_ring;
++	rings = l && l->zdata && !d->dead && l->data_tx_ring && l->data_rx_ring;
 +	s->tx_ret = rings ? tb_ring_get_stats(l->data_tx_ring, &s->tx) : -ENODEV;
 +	s->rx_ret = rings ? tb_ring_get_stats(l->data_rx_ring, &s->rx) : -ENODEV;
 +}
-+void sn_data_receive(struct sn_device *d)
++/* One link's data RX: count landed bytes into the expected burst. */
++static void sn_link_data_receive(struct sn_device *d, struct sn_link *l)
 +{
-+	struct sn_link *l = d->link;
 +	int i;
 +
-+	lockdep_assert_held(&d->lock);
-+	if (!d->zdata || d->dead)
++	if (!l->zdata || l->faulted)
 +		return;
 +	for (i = 0; i < SN_RING_SIZE; i++) {
 +		struct sn_slot *s = &l->data_rx[l->data_rx_tail % SN_RING_SIZE];
@@ -2602,7 +2810,12 @@ new file mode 100644
 +		dma_rmb();
 +		size = tb_ring_frame_size(&s->frame);
 +		if (s->frame.flags & (RING_DESC_CRC_ERROR | RING_DESC_BUFFER_OVERRUN)) {
-+			/* E2E makes this unreachable; byte accounting cannot recover. */
++			/* E2E makes this unreachable; byte accounting cannot
++			 * recover. Grouped, the attempt restarts on another link. */
++			if (d->grouped) {
++				l->faulted = true;
++				return;
++			}
 +			if (d->qp)
 +				sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
 +			continue;
@@ -2628,24 +2841,35 @@ new file mode 100644
 +			 * byte count makes the placement visible. */
 +			if (d->qp->zc_received + size == d->qp->zc_total) {
 +				struct sn_mr *m = d->qp->zc_mr;
++				struct sn_mr_map *map = m ? sn_mr_find_map(m, sn_link_nhi(l)) : NULL;
 +
-+				if (m && m->map_nents && !m->dmabuf)
-+					dma_sync_sg_for_cpu(m->map_dev,
-+						m->umem->sgt_append.sgt.sgl,
-+						m->umem->sgt_append.sgt.orig_nents,
-+						DMA_FROM_DEVICE);
++				if (map && !m->dmabuf)
++					dma_sync_sg_for_cpu(map->dev, map->sgt->sgl,
++						map->sgt->orig_nents, DMA_FROM_DEVICE);
 +			}
 +			sn_engine_zc_bytes(d->qp, size);
++			/* The engine may have stopped this link meanwhile. */
++			if (l->faulted || !l->zdata)
++				return;
 +		}
 +	}
 +	if (d->qp && d->qp->zc_expect && d->qp->zc_link == l)
 +		sn_zdata_repost(l, d->qp);
 +}
++void sn_data_receive(struct sn_device *d)
++{
++	unsigned int i;
++
++	lockdep_assert_held(&d->lock);
++	for (i = 0; i < SN_MAX_LINKS && !d->dead; i++)
++		if (d->links[i])
++			sn_link_data_receive(d, d->links[i]);
++}
 diff --git a/drivers/infiniband/hw/strix_nhi/verbs.c b/drivers/infiniband/hw/strix_nhi/verbs.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/infiniband/hw/strix_nhi/verbs.c
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,638 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include <linux/random.h>
 +#include <linux/vmalloc.h>
@@ -2768,6 +2992,26 @@ new file mode 100644
 +	a->sys_image_guid = ib->node_guid;
 +	return 0;
 +}
++/* The port is up while the session is and some link can carry it. */
++static bool sn_port_up(struct sn_device *d)
++{
++	unsigned int i;
++
++	lockdep_assert_held(&d->lock);
++	if (d->dead || !sn_ready(&d->ready))
++		return false;
++	for (i = 0; i < SN_MAX_LINKS; i++) {
++		struct sn_link *l = d->links[i];
++		struct tb_xdomain *xd;
++
++		if (!l || l->reset_rings || l->lstate == SN_LS_QUARANTINED)
++			continue;
++		xd = tb_service_parent(l->service);
++		if (!smp_load_acquire(&xd->native_dma_stopping) && !READ_ONCE(xd->is_unplugged))
++			return true;
++	}
++	return false;
++}
 +static int sn_query_port(struct ib_device *ib, u32 port, struct ib_port_attr *a)
 +{
 +	struct sn_device *d = sn_dev(ib);
@@ -2775,9 +3019,7 @@ new file mode 100644
 +	if (port != 1) return -EINVAL;
 +	memset(a, 0, sizeof(*a));
 +	mutex_lock(&d->lock);
-+	a->state = !d->dead && !d->link->reset_rings && sn_ready(&d->ready) &&
-+		!smp_load_acquire(&tb_service_parent(d->link->service)->native_dma_stopping) &&
-+		!READ_ONCE(tb_service_parent(d->link->service)->is_unplugged) ? IB_PORT_ACTIVE : IB_PORT_DOWN;
++	a->state = sn_port_up(d) ? IB_PORT_ACTIVE : IB_PORT_DOWN;
 +	a->phys_state = a->state == IB_PORT_ACTIVE ? IB_PORT_PHYS_STATE_LINK_UP : IB_PORT_PHYS_STATE_DISABLED;
 +	a->max_mtu = a->active_mtu = IB_MTU_4096;
 +	a->gid_tbl_len = a->pkey_tbl_len = 1;
@@ -3152,9 +3394,13 @@ new file mode 100644
 +static ssize_t native_stats_show(struct device *dev, struct device_attribute *attr, char *buf)
 +{
 +	struct sn_device *d = sn_dev(container_of(dev, struct ib_device, dev));
++	struct sn_link *l = NULL;
++	unsigned int i;
 +	ssize_t n;
 +
 +	mutex_lock(&d->lock);
++	for (i = 0; i < SN_MAX_LINKS && !l; i++)
++		l = d->links[i];
 +	n = sysfs_emit(buf, "tx_frames %llu\nrx_frames %llu\nbad_frames %llu\nplaced_send_bytes %llu\nplaced_write_bytes %llu\nplaced_read_bytes %llu\nzc_bursts %llu\nzc_retries %llu\nzc_aborts %llu\npoll_passes %llu\npoll_sleeps %llu\npoll_wake_kick %llu\npoll_wake_tick %llu\nsched_calls %llu\nrnr_sent %llu\nzc_read_retx %llu\nzc_read_dup_inflight %llu\nzc_read_rearm %llu\nzc_seq_ahead %llu\nzc_seq_stale %llu\nzc_read_dup_posting %llu\nzc_read_dup_undrained %llu\nzc_read_fallback %llu\nzc_read_fallback_served %llu\nzc_fb_wait_midpost %llu\nzc_fb_wait_drain %llu\nzc_fb_reserve %llu\nzc_read_req_drop %llu\nzc_resp_retry_exc %llu\nzc_resp_start_exc %llu\nzc_read_ops %llu\nzc_read_fault_injected %llu\nzc_send_ops %llu\nzc_send_fault_injected %llu\nzc_desc_dup %llu\nzc_ack_probe %llu\nmax_pass_gap_us %llu\nack_dropped %llu\nzc_send_refused %llu\nzc_send_fallback %llu\nversion_mismatch %llu\nzc_read_probe %llu\nzc_burst_stalls %llu\nstripe_ops %llu\nstripe_tx_bytes %llu\nstripe_rx_bytes %llu\n",
 +		d->tx_frames, d->rx_frames, d->bad_frames, d->send_bytes,
 +		d->write_bytes, d->read_bytes, d->zc_bursts, d->zc_retries, d->zc_aborts,
@@ -3174,8 +3420,8 @@ new file mode 100644
 +	n += sysfs_emit_at(buf, n,
 +		"zdata %d\ndata_tx_head %u\ndata_tx_tail %u\ndata_rx_head %u\n"
 +		"data_rx_tail %u\nzdata_posted %u\n",
-+		d->zdata, d->link->data_tx_head, d->link->data_tx_tail,
-+		d->link->data_rx_head, d->link->data_rx_tail, d->link->zdata_posted);
++		d->zdata, l ? l->data_tx_head : 0, l ? l->data_tx_tail : 0,
++		l ? l->data_rx_head : 0, l ? l->data_rx_tail : 0, l ? l->zdata_posted : 0);
 +	if (d->qp) {
 +		struct sn_qp *q = d->qp;
 +
@@ -3266,11 +3512,13 @@ diff --git a/drivers/infiniband/hw/strix_nhi/mr.c b/drivers/infiniband/hw/strix_
 new file mode 100644
 --- /dev/null
 +++ b/drivers/infiniband/hw/strix_nhi/mr.c
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,409 @@
 +// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/pci.h>
 +#include <linux/scatterlist.h>
 +#include <linux/vmalloc.h>
 +#include "strix_nhi.h"
++#include "native_platform.h"
 +
 +struct sn_mr *sn_mr_get(struct sn_qp *q, u32 key, u64 address, u32 length, u32 access)
 +{
@@ -3360,34 +3608,76 @@ new file mode 100644
 +	kvfree(pages);
 +	return vaddr;
 +}
-+/* Lazily DMA-map the MR's pinned pages for the NHI device (first zero-copy
-+ * use); unmapped again at deregistration. The mapping device is the ring DMA
-+ * device, same as the coherent staging buffers. */
-+int sn_mr_ensure_mapped(struct sn_device *d, struct sn_mr *m)
++/* DMA-map a CPU MR's pinned pages for one NHI (first zero-copy use there);
++ * unmapped again at deregistration. Slot 0 maps the umem's own table, as
++ * before rail groups. Another NHI needs a copy of it, because dma_map_sg()
++ * stores the device's addresses in the entries themselves. */
++static int sn_mr_map_cpu(struct sn_mr *m, struct sn_mr_map *map, struct device *dev)
 +{
-+	struct device *dev;
-+	int n;
++	struct sg_table *src = &m->umem->sgt_append.sgt;
++	struct scatterlist *s, *t;
++	int i, n;
 +
-+	lockdep_assert_held(&d->lock);
-+	/* A GPU MR is mapped for the NHI by its exporter at registration. */
-+	if (m->map_nents || m->dmabuf)
-+		return 0;
-+	if (!d->link->rx_ring)
-+		return -ENODEV;
-+	dev = tb_ring_dma_device(d->link->rx_ring);
-+	n = dma_map_sg(dev, m->umem->sgt_append.sgt.sgl,
-+		m->umem->sgt_append.sgt.orig_nents, DMA_BIDIRECTIONAL);
-+	if (!n)
++	if (map == &m->map[0]) {
++		map->sgt = src;
++	} else {
++		if (sg_alloc_table(&map->clone, src->orig_nents, GFP_KERNEL))
++			return -ENOMEM;
++		t = map->clone.sgl;
++		for_each_sg(src->sgl, s, src->orig_nents, i) {
++			sg_set_page(t, sg_page(s), s->length, s->offset);
++			t = sg_next(t);
++		}
++		map->cloned = true;
++		map->sgt = &map->clone;
++	}
++	n = dma_map_sg(dev, map->sgt->sgl, map->sgt->orig_nents, DMA_BIDIRECTIONAL);
++	if (!n) {
++		if (map->cloned)
++			sg_free_table(&map->clone);
++		map->cloned = false;
++		map->sgt = NULL;
 +		return -ENOMEM;
-+	m->map_dev = dev;
-+	m->map_nents = n;
-+	/* The segment list identity may have changed; drop any stale cursor. */
-+	m->cur_sg = NULL; m->cur_idx = 0; m->cur_off = 0;
++	}
++	map->dev = get_device(dev);
++	map->nents = n;
++	map->cur_sg = NULL; map->cur_idx = 0; map->cur_off = 0;
 +	return 0;
++}
++struct sn_mr_map *sn_mr_find_map(struct sn_mr *m, struct device *dev)
++{
++	unsigned int i;
++
++	for (i = 0; dev && i < SN_MR_MAPS; i++)
++		if (m->map[i].dev == dev)
++			return &m->map[i];
++	return NULL;
++}
++struct sn_mr_map *sn_mr_mapping(struct sn_link *l, struct sn_mr *m)
++{
++	struct device *dev = sn_link_nhi(l);
++	struct sn_mr_map *map;
++	unsigned int i;
++	int ret;
++
++	lockdep_assert_held(&l->device->lock);
++	map = sn_mr_find_map(m, dev);
++	if (map)
++		return map;
++	/* A GPU MR is mapped for every NHI it can use at registration. */
++	if (m->dmabuf)
++		return ERR_PTR(-ENODEV);
++	for (i = 0; i < SN_MR_MAPS; i++) {
++		if (m->map[i].dev)
++			continue;
++		ret = sn_mr_map_cpu(m, &m->map[i], dev);
++		return ret ? ERR_PTR(ret) : &m->map[i];
++	}
++	return ERR_PTR(-ENOSPC);
 +}
 +/* NHI DMA address for an iova inside the MR, and the contiguous bytes
 + * available there (bounded by the DMA segment). Never spans segments. */
-+dma_addr_t sn_mr_dma(struct sn_mr *m, u64 address, u32 *max_len)
++dma_addr_t sn_mr_dma(struct sn_mr *m, struct sn_mr_map *map, u64 address, u32 *max_len)
 +{
 +	struct scatterlist *sg;
 +	u64 skip = address - m->base + ib_umem_offset(m->umem), off;
@@ -3396,22 +3686,36 @@ new file mode 100644
 +	*max_len = 0;
 +	/* Resume from the cursor when the walk moves forward, which is the normal
 +	 * case within a burst; otherwise restart from the head. */
-+	if (m->cur_sg && skip >= m->cur_off) {
-+		sg = m->cur_sg; off = m->cur_off; i = m->cur_idx;
++	if (map->cur_sg && skip >= map->cur_off) {
++		sg = map->cur_sg; off = map->cur_off; i = map->cur_idx;
 +	} else {
-+		sg = m->umem->sgt_append.sgt.sgl; off = 0; i = 0;
++		sg = map->sgt->sgl; off = 0; i = 0;
 +	}
-+	for (; i < (unsigned int)m->map_nents && sg; i++, sg = sg_next(sg)) {
++	for (; i < (unsigned int)map->nents && sg; i++, sg = sg_next(sg)) {
 +		if (skip < off + sg_dma_len(sg)) {
 +			u64 inner = skip - off;
 +
 +			*max_len = sg_dma_len(sg) - inner;
-+			m->cur_sg = sg; m->cur_idx = i; m->cur_off = off;
++			map->cur_sg = sg; map->cur_idx = i; map->cur_off = off;
 +			return sg_dma_address(sg) + inner;
 +		}
 +		off += sg_dma_len(sg);
 +	}
 +	return 0;
++}
++/* Every supported NHI in the system, with a reference each. A grouped GPU MR
++ * is mapped for all of them at registration: only registration has the
++ * DMA-BUF fd, and a failover attempt may burst through either cable. */
++static unsigned int sn_nhis(struct device **devs, unsigned int max)
++{
++	struct pci_dev *p = NULL;
++	unsigned int n = 0;
++
++	while (n < max && (p = pci_get_device(PCI_VENDOR_ID_AMD, PCI_ANY_ID, p)))
++		if (sn_supported_nhi(p->vendor, p->device))
++			devs[n++] = get_device(&p->dev);
++	pci_dev_put(p);
++	return n;
 +}
 +struct ib_mr *sn_reg_user_mr(struct ib_pd *pd, u64 start, u64 length,
 +			   u64 iova, int access, struct ib_dmah *dmah,
@@ -3460,8 +3764,6 @@ new file mode 100644
 +	m->ib.rkey = m->ib.lkey;
 +	m->base = iova; m->size = length; m->pinned = pinned; m->access = access;
 +	m->ib.iova = iova; m->ib.length = length;
-+	m->map_nents = 0; m->map_dev = NULL;
-+	m->cur_sg = NULL; m->cur_idx = 0; m->cur_off = 0;
 +	list_add_tail(&m->entry, &d->mrs);
 +	d->mr_count++; d->pinned += pinned;
 +	mutex_unlock(&d->lock);
@@ -3476,14 +3778,17 @@ new file mode 100644
 + * its own -- pinned, mapped and trimmed to [offset, offset + length) by the
 + * core helper; the data path then uses that mapping as is. A CPU mapping is
 + * made too, because the staged paths (small or unaligned operations, and the
-+ * zero-copy READ fallback's snapshot) copy through sn_mr_copy(). */
++ * zero-copy READ fallback's snapshot) copy through sn_mr_copy(). Alone, the
++ * attachment is for the link's NHI; grouped, there is one per NHI (sn_nhis). */
 +struct ib_mr *sn_reg_user_mr_dmabuf(struct ib_pd *pd, u64 offset, u64 length,
 +				   u64 iova, int fd, int access,
 +				   struct ib_dmah *dmah,
 +				   struct uverbs_attr_bundle *attrs)
 +{
 +	struct sn_device *d = sn_dev(pd->device);
-+	struct ib_umem_dmabuf *umem;
++	struct ib_umem_dmabuf *umems[SN_MR_MAPS] = { NULL };
++	struct device *devs[SN_MR_MAPS];
++	unsigned int n = 0, i;
 +	struct sn_mr *m;
 +	u64 pinned = PAGE_ALIGN(length);
 +	int ret = 0;
@@ -3506,49 +3811,65 @@ new file mode 100644
 +	else if (d->mr_count == SN_MAX_MRS || pinned > SN_PIN_BYTES - d->pinned)
 +		ret = -ENOMEM;
 +	else if (d->key_serial == U32_MAX) ret = -EOVERFLOW;
++	if (!ret && !d->grouped && !d->links[0])
++		ret = -ENODEV;
 +	if (ret)
 +		goto fail;
++	if (!d->grouped)
++		devs[n++] = get_device(sn_link_nhi(d->links[0]));
 +	/* Reserve the slot and quota before dropping the lock for the import,
 +	 * which may wait on the exporter's fences. */
 +	d->mr_count++; d->pinned += pinned;
 +	mutex_unlock(&d->lock);
 +
-+	umem = ib_umem_dmabuf_get_pinned_with_dma_device(&d->ib,
-+		tb_service_parent(d->link->service)->tb->nhi->dev, offset, length,
-+		fd, access);
-+	if (IS_ERR(umem)) {
-+		ret = PTR_ERR(umem);
-+		goto unreserve;
++	if (d->grouped)
++		n = sn_nhis(devs, SN_MR_MAPS);
++	ret = -ENODEV;
++	for (i = 0; i < n; i++) {
++		umems[i] = ib_umem_dmabuf_get_pinned_with_dma_device(&d->ib,
++			devs[i], offset, length, fd, access);
++		if (IS_ERR(umems[i])) {
++			ret = PTR_ERR(umems[i]);
++			umems[i] = NULL;
++			goto release;
++		}
 +	}
-+	ret = dma_buf_vmap_unlocked(umem->attach->dmabuf, &m->vmap);
-+	if (ret) {
-+		ib_umem_release(&umem->umem);
-+		goto unreserve;
-+	}
++	if (n)
++		ret = dma_buf_vmap_unlocked(umems[0]->attach->dmabuf, &m->vmap);
++	if (ret)
++		goto release;
 +	mutex_lock(&d->lock);
 +	if (d->dead || d->key_serial == U32_MAX) {
 +		ret = d->dead ? -ENODEV : -EOVERFLOW;
 +		mutex_unlock(&d->lock);
-+		dma_buf_vunmap_unlocked(umem->attach->dmabuf, &m->vmap);
-+		ib_umem_release(&umem->umem);
-+		goto unreserve;
++		dma_buf_vunmap_unlocked(umems[0]->attach->dmabuf, &m->vmap);
++		goto release;
 +	}
-+	m->dmabuf = umem;
-+	m->umem = &umem->umem;
++	m->dmabuf = umems[0];
++	m->umem = &umems[0]->umem;
 +	m->ib.device = &d->ib;
 +	m->ib.pd = pd;
 +	m->ib.lkey = ++d->key_serial;
 +	m->ib.rkey = m->ib.lkey;
 +	m->base = iova; m->size = length; m->pinned = pinned; m->access = access;
 +	m->ib.iova = iova; m->ib.length = length;
-+	/* The exporter's mapping, trimmed to the MR, is the NHI mapping. */
-+	m->map_dev = tb_service_parent(d->link->service)->tb->nhi->dev;
-+	m->map_nents = umem->umem.sgt_append.sgt.nents;
-+	m->cur_sg = NULL; m->cur_idx = 0; m->cur_off = 0;
++	/* Each exporter mapping, trimmed to the MR, is that NHI's mapping; the
++	 * slots take over the device references. */
++	for (i = 0; i < n; i++) {
++		m->map[i].dev = devs[i];
++		m->map[i].dmabuf = i ? umems[i] : NULL;
++		m->map[i].sgt = &umems[i]->umem.sgt_append.sgt;
++		m->map[i].nents = umems[i]->umem.sgt_append.sgt.nents;
++	}
 +	list_add_tail(&m->entry, &d->mrs);
 +	mutex_unlock(&d->lock);
 +	return &m->ib;
-+unreserve:
++release:
++	for (i = 0; i < n; i++) {
++		if (umems[i])
++			ib_umem_release(&umems[i]->umem);
++		put_device(devs[i]);
++	}
 +	mutex_lock(&d->lock);
 +	d->mr_count--; d->pinned -= pinned;
 +fail:
@@ -3556,16 +3877,30 @@ new file mode 100644
 +	kfree(m);
 +	return ERR_PTR(ret);
 +}
-+/* Undo a registration's mappings and drop its memory: the NHI mapping of a
-+ * CPU MR, or the CPU mapping of a GPU MR (whose NHI mapping, pin, attachment
-+ * and DMA-BUF reference ib_umem_release() drops). */
++/* Undo a registration's mappings and drop its memory: each NHI mapping of a
++ * CPU MR, or the CPU mapping and extra attachments of a GPU MR (whose first
++ * NHI mapping, pin, attachment and DMA-BUF reference ib_umem_release()
++ * drops). */
 +static void sn_mr_release(struct sn_mr *m)
 +{
++	unsigned int i;
++
 +	if (m->dmabuf)
 +		dma_buf_vunmap_unlocked(m->dmabuf->attach->dmabuf, &m->vmap);
-+	else if (m->map_nents)
-+		dma_unmap_sg(m->map_dev, m->umem->sgt_append.sgt.sgl,
-+			m->umem->sgt_append.sgt.orig_nents, DMA_BIDIRECTIONAL);
++	for (i = 0; i < SN_MR_MAPS; i++) {
++		struct sn_mr_map *map = &m->map[i];
++
++		if (!map->dev)
++			continue;
++		if (map->dmabuf)
++			ib_umem_release(&map->dmabuf->umem);
++		else if (!m->dmabuf)
++			dma_unmap_sg(map->dev, map->sgt->sgl, map->sgt->orig_nents,
++				     DMA_BIDIRECTIONAL);
++		if (map->cloned)
++			sg_free_table(&map->clone);
++		put_device(map->dev);
++	}
 +	if (m->vaddr)
 +		vunmap(m->vaddr);
 +	ib_umem_release(m->umem);
@@ -3591,7 +3926,7 @@ diff --git a/drivers/infiniband/hw/strix_nhi/protocol.c b/drivers/infiniband/hw/
 new file mode 100644
 --- /dev/null
 +++ b/drivers/infiniband/hw/strix_nhi/protocol.c
-@@ -0,0 +1,1832 @@
+@@ -0,0 +1,1861 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include "strix_nhi.h"
 +
@@ -3778,26 +4113,44 @@ new file mode 100644
 +	l->peer_zdata = !!(h->total & SN_CAP_ZDATA);
 +	l->last_rx_ns = ktime_get_ns();
 +}
++/* Another link than l is up. */
++static bool sn_other_link_up(struct sn_device *d, const struct sn_link *l)
++{
++	unsigned int i;
++
++	for (i = 0; i < SN_MAX_LINKS; i++)
++		if (d->links[i] != l && sn_link_up(d->links[i]))
++			return true;
++	return false;
++}
 +/* LINK_HELLO every SN_LINK_HELLO_NS, and at once when the recorded peer
 + * nonce changes. Not activity: an idle pair must go quiet. */
 +static void sn_link_progress(struct sn_device *d, struct sn_link *l, u64 now)
 +{
 +	struct sn_header h = {0};
-+	unsigned int i;
 +
 +	if (l->lstate == SN_LS_QUARANTINED || !sn_link_local_ready(l))
 +		return;
 +	/* Silence: no frame of this pairing for SN_LINK_SILENCE_NS of local
-+	 * running time. Never the last up link: the QP's own retry budget
-+	 * handles a dead last link, and one local stall must not take every
-+	 * link down at once. */
-+	if (sn_link_up(l) && now - l->last_rx_ns >= SN_LINK_SILENCE_NS) {
-+		for (i = 0; i < SN_MAX_LINKS; i++) {
-+			if (d->links[i] != l && sn_link_up(d->links[i])) {
-+				d->link_silences++;
-+				sn_link_quarantine(d, l);
-+				return;
-+			}
++	 * running time; or control frames queued SN_LINK_TX_STALL_NS with none
++	 * completing, so the peer takes nothing on this link. Never the last up
++	 * link: the QP's own retry budget handles a dead last link, and one
++	 * stall (local, or the peer's on every link at once) must not take every
++	 * link down. */
++	if (sn_link_up(l) && sn_other_link_up(d, l)) {
++		/* Both clocks may be newer than now: frames this pass already
++		 * sent or received stamp them. */
++		if (now >= l->last_rx_ns + SN_LINK_SILENCE_NS) {
++			d->link_silences++;
++			sn_link_quarantine(d, l);
++			return;
++		}
++		/* sn_link_tx_queued() reaps, which may move the clock. */
++		if (now >= l->tx_moved_ns + SN_LINK_TX_STALL_NS && sn_link_tx_queued(l) &&
++		    now >= l->tx_moved_ns + SN_LINK_TX_STALL_NS) {
++			d->link_tx_stalls++;
++			sn_link_quarantine(d, l);
++			return;
 +		}
 +	}
 +	if (!l->hello_due && now < l->next_link_hello)
@@ -5001,8 +5354,19 @@ new file mode 100644
 +	 * peer: restart every link's silence measurement. */
 +	if (d->last_engine_ns && now - d->last_engine_ns >= SN_PASS_GAP_NS)
 +		for (i = 0; i < SN_MAX_LINKS; i++)
-+			if (d->links[i]) d->links[i]->last_rx_ns = now;
++			if (d->links[i])
++				d->links[i]->last_rx_ns = d->links[i]->tx_moved_ns = now;
 +	d->last_engine_ns = now;
++	/* Links the platform saw fail (grouped only) are quarantined here,
++	 * between engine steps, where the offline suite kills links. */
++	for (i = 0; i < SN_MAX_LINKS && !d->dead; i++) {
++		struct sn_link *x = d->links[i];
++
++		if (x && x->faulted && x->lstate != SN_LS_QUARANTINED) {
++			d->link_faults++;
++			sn_link_quarantine(d, x);
++		}
++	}
 +	/* Notices of our quarantined links, on every up link, until acknowledged. */
 +	for (i = 0; i < SN_MAX_LINKS; i++) {
 +		struct sn_link *x = d->links[i];

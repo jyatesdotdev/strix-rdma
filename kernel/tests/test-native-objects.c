@@ -88,8 +88,12 @@ struct ib_wc { u64 wr_id; enum ib_wc_status status; struct ib_qp *qp; unsigned o
 struct device { int dummy; };
 struct scatterlist { int dummy; };
 enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE, DMA_FROM_DEVICE };
-struct fake_umem { struct { struct { struct scatterlist *sgl; int nents, orig_nents; } sgt; } sgt_append; };
-static unsigned dma_unmaps, vunmaps;
+struct sg_table { struct scatterlist *sgl; int nents, orig_nents; };
+struct fake_umem { struct { struct sg_table sgt; } sgt_append; };
+static unsigned dma_unmaps, vunmaps, sg_frees, device_refs;
+static struct device *get_device(struct device *dev) { assert(dev); device_refs++; return dev; }
+static void put_device(struct device *dev) { assert(dev && device_refs); device_refs--; }
+static void sg_free_table(struct sg_table *t) { assert(t); sg_frees++; }
 static void dma_unmap_sg(struct device *dev, struct scatterlist *sg, int n, enum dma_data_direction dir)
 { (void)dev; (void)sg; (void)n; (void)dir; dma_unmaps++; }
 /* GPU-memory (DMA-BUF) MR: only what sn_mr_release() touches. */
@@ -108,27 +112,35 @@ struct tb_service { struct tb_xdomain *xd; };
 static struct tb_xdomain *tb_service_parent(struct tb_service *s) { return s->xd; }
 static struct dma_buf import_buf;
 static struct dma_buf_attachment import_att = { .dmabuf = &import_buf };
-static struct ib_umem_dmabuf import_umem = { .attach = &import_att };
-static struct device *import_dev;
-static int import_err, vmap_err, imports;
+/* One attachment per import, each for its own device. */
+static struct ib_umem_dmabuf import_umems[8];
+static struct device *import_dev, *import_devs[8];
+static int import_err, import_err_at, vmap_err, imports;
 static bool *import_kills;
 static char vmap_backing[16];
 static struct ib_umem_dmabuf *ib_umem_dmabuf_get_pinned_with_dma_device(struct ib_device *ib,
 	struct device *dev, unsigned long offset, size_t size, int fd, int access)
 {
 	(void)ib; (void)offset; (void)size; (void)fd; (void)access;
+	struct ib_umem_dmabuf *u = &import_umems[imports % 8];
+
+	import_devs[imports % 8] = dev;
 	imports++; import_dev = dev;
 	if (import_kills) *import_kills = true;
-	if (import_err) return ERR_PTR(import_err);
-	import_umem.umem.sgt_append.sgt.nents = 7;
-	return &import_umem;
+	if (import_err && (!import_err_at || imports == import_err_at)) return ERR_PTR(import_err);
+	u->attach = &import_att;
+	u->umem.sgt_append.sgt.nents = 6 + imports;
+	return u;
 }
 static int dma_buf_vmap_unlocked(struct dma_buf *b, struct iosys_map *map)
 { assert(b == &import_buf); if (vmap_err) return vmap_err; map->vaddr = vmap_backing; return 0; }
+#define SN_MR_MAPS 2
+struct sn_mr_map { struct device *dev; struct sg_table *sgt; int nents;
+	struct sg_table clone; bool cloned; struct ib_umem_dmabuf *dmabuf;
+	struct scatterlist *cur_sg; unsigned cur_idx; u64 cur_off; };
 struct sn_mr { struct ib_mr ib; struct list_head entry; u64 base, size, pinned;
-	u32 access, users; int map_nents; struct device *map_dev; struct fake_umem *umem;
-	struct ib_umem_dmabuf *dmabuf; struct iosys_map vmap;
-	struct scatterlist *cur_sg; unsigned cur_idx; u64 cur_off; void *vaddr; };
+	u32 access, users; struct sn_mr_map map[SN_MR_MAPS]; struct fake_umem *umem;
+	struct ib_umem_dmabuf *dmabuf; struct iosys_map vmap; void *vaddr; };
 static unsigned kvunmaps;
 static void vunmap(void *p) { assert(p); kvunmaps++; }
 struct sn_wqe { struct sn_mr *mr; u64 id, address, remote_address; u32 length, flags, opcode, rkey, imm; };
@@ -139,9 +151,20 @@ struct sn_qp { struct ib_qp ib; struct { int qp_state; unsigned max_rd_atomic; }
 	bool all_signaled, bound, destroying; u64 progress_deadline; };
 /* Only the link's service is reached here (the DMA-BUF import's device). */
 struct sn_link { struct tb_service *service; };
-struct sn_device { struct ib_device ib; int lock; bool dead;
+struct sn_device { struct ib_device ib; int lock; bool dead, grouped;
 	struct list_head mrs; unsigned mr_count; u64 pinned, key_serial; struct ib_qp wc_qp[2];
-	struct sn_link *link; };
+	struct sn_link *links[SN_MAX_LINKS]; };
+static struct device *sn_link_nhi(const struct sn_link *l) { return tb_service_parent(l->service)->tb->nhi->dev; }
+/* Grouped: the system's NHIs (modeled), referenced for the caller. */
+static struct device *system_nhis[2];
+static unsigned system_nhi_count;
+static unsigned sn_nhis(struct device **devs, unsigned max)
+{
+	unsigned n;
+
+	for (n = 0; n < system_nhi_count && n < max; n++) devs[n] = get_device(system_nhis[n]);
+	return n;
+}
 struct ib_sge { u64 addr; u32 length, lkey; };
 struct ib_send_wr { const struct ib_send_wr *next; u64 wr_id;
 	int opcode, send_flags, num_sge; struct ib_sge *sg_list; union { __be32 imm_data; } ex; };
@@ -324,19 +347,42 @@ static void mr_release_kinds(void)
 	struct ib_umem_dmabuf *gpu;
 	char backing[8];
 
+	static struct device nhi0, nhi1;
+	struct ib_umem_dmabuf *gpu2;
+
 	setup();
-	mr->map_nents = 3; mr->vaddr = &kvunmaps; dma_unmaps = vunmaps = kvunmaps = 0;
+	mr->map[0].dev = get_device(&nhi0); mr->map[0].sgt = &mr->umem->sgt_append.sgt;
+	mr->vaddr = &kvunmaps; dma_unmaps = vunmaps = kvunmaps = sg_frees = 0;
 	cleanup();
-	assert(dma_unmaps == 1 && !vunmaps && kvunmaps == 1);
+	assert(dma_unmaps == 1 && !vunmaps && kvunmaps == 1 && !sg_frees && !device_refs);
+	/* A second NHI's mapping is its own table copy: unmapped and freed. */
+	setup();
+	mr->map[0].dev = get_device(&nhi0); mr->map[0].sgt = &mr->umem->sgt_append.sgt;
+	mr->map[1].dev = get_device(&nhi1); mr->map[1].sgt = &mr->map[1].clone; mr->map[1].cloned = true;
+	mr->vaddr = &kvunmaps; dma_unmaps = vunmaps = kvunmaps = sg_frees = 0;
+	cleanup();
+	assert(dma_unmaps == 2 && sg_frees == 1 && kvunmaps == 1 && !device_refs);
 	setup();
 	gpu = calloc(1, sizeof(*gpu)); assert(gpu);
 	gpu->attach = &att;
 	free(mr->umem); mr->umem = &gpu->umem; mr->dmabuf = gpu;
-	mr->map_nents = 5; mr->vmap.vaddr = backing; dma_unmaps = vunmaps = kvunmaps = 0;
+	mr->map[0].dev = get_device(&nhi0); mr->map[0].sgt = &gpu->umem.sgt_append.sgt;
+	mr->vmap.vaddr = backing; dma_unmaps = vunmaps = kvunmaps = 0;
 	assert(!sn_dereg_mr(&mr->ib, NULL));
 	assert(unpins == 1 && !dma_unmaps && vunmaps == 1 && !kvunmaps && !d.mr_count && !d.pinned);
-	free(gpu);
-	puts("ok 5 - MR release: CPU MR dma-unmapped and its kernel mapping dropped, GPU (DMA-BUF) MR vunmapped and never dma-unmapped");
+	assert(!device_refs);
+	/* Grouped GPU MR: the second NHI's attachment is released as well. */
+	setup();
+	gpu2 = calloc(1, sizeof(*gpu2)); assert(gpu2);
+	free(mr->umem); mr->umem = &gpu->umem; mr->dmabuf = gpu;
+	mr->map[0].dev = get_device(&nhi0); mr->map[0].sgt = &gpu->umem.sgt_append.sgt;
+	mr->map[1].dev = get_device(&nhi1); mr->map[1].sgt = &gpu2->umem.sgt_append.sgt;
+	mr->map[1].dmabuf = gpu2;
+	mr->vmap.vaddr = backing; dma_unmaps = vunmaps = 0;
+	assert(!sn_dereg_mr(&mr->ib, NULL));
+	assert(unpins == 2 && !dma_unmaps && vunmaps == 1 && !device_refs);
+	free(gpu); free(gpu2);
+	puts("ok 5 - MR release: every NHI mapping of a CPU MR dma-unmapped (copies freed) and its kernel mapping dropped; a GPU (DMA-BUF) MR vunmapped, its extra attachments released, never dma-unmapped");
 }
 /* sn_reg_user_mr_dmabuf(): validation happens before any import; the import
  * targets the NHI's DMA device; the slot and quota reserved across the unlocked
@@ -356,7 +402,7 @@ static void dmabuf_registration(void)
 
 	setup();
 	static struct sn_link link; link.service = &svc;
-	pd.device = &d.ib; d.link = &link; d.key_serial = 40; imports = 0;
+	pd.device = &d.ib; d.links[0] = &link; d.key_serial = 40; imports = 0;
 	/* Rejected before any import. */
 	assert(PTR_ERR(sn_reg_user_mr_dmabuf(&pd, 100, 4096, 0x10000, 3, rw, NULL, NULL)) == -EINVAL);
 	assert(PTR_ERR(sn_reg_user_mr_dmabuf(&pd, 0, 4096, 0x10010, 3, rw, NULL, NULL)) == -EINVAL);
@@ -386,8 +432,9 @@ static void dmabuf_registration(void)
 				   rw | IB_ACCESS_RELAXED_ORDERING, NULL, NULL);
 	assert(!IS_ERR(ib) && import_dev == &nhi_dev);
 	g = container_of(ib, struct sn_mr, ib);
-	assert(g->dmabuf == &import_umem && g->umem == &import_umem.umem && g->vmap.vaddr == vmap_backing);
-	assert(g->map_dev == &nhi_dev && g->map_nents == 7 && g->base == 0x7f0000000000ULL);
+	assert(g->dmabuf == &import_umems[3] && g->umem == &import_umems[3].umem && g->vmap.vaddr == vmap_backing);
+	assert(g->map[0].dev == &nhi_dev && g->map[0].nents == 10 && !g->map[0].dmabuf && !g->map[1].dev);
+	assert(g->base == 0x7f0000000000ULL && device_refs == 1);
 	assert(ib->lkey == 41 && ib->rkey == 41 && g->size == 3 * 4096 + 1 && g->pinned == 4 * 4096);
 	assert(g->access == rw);
 	assert(d.mr_count == 2 && d.pinned == SN_MR_BYTES + 4 * 4096 && !d.lock);
@@ -397,8 +444,31 @@ static void dmabuf_registration(void)
 	assert(!IS_ERR(sn_reg_user_mr_dmabuf(&pd, 0, SN_MR_BYTES / 2, 0x100000000ULL, 4, rw, NULL, NULL)));
 	assert(!IS_ERR(sn_reg_user_mr_dmabuf(&pd, 0, 4096, 0x200000000ULL, 5, rw, NULL, NULL)));
 	assert(PTR_ERR(sn_reg_user_mr_dmabuf(&pd, 0, 4096, 0x300000000ULL, 6, rw, NULL, NULL)) == -ENOMEM);
-	assert(d.mr_count == 4 && !d.lock);
-	puts("ok 6 - GPU (DMA-BUF) MR registration: validation first, optional hints ignored, NHI attach device, reservation returned on every failure");
+	assert(d.mr_count == 4 && !d.lock && device_refs == 3);
+	/* Grouped: one attachment per NHI in the system, whatever the links;
+	 * a failing second import releases the first and every reference. */
+	setup();
+	static struct device nhi_a, nhi_b;
+	system_nhis[0] = &nhi_a; system_nhis[1] = &nhi_b; system_nhi_count = 2;
+	pd.device = &d.ib; d.grouped = true; d.links[0] = NULL; imports = 0; device_refs = 0;
+	import_err = -ENOMEM; import_err_at = 2; unpins = 0;
+	assert(PTR_ERR(sn_reg_user_mr_dmabuf(&pd, 0, 4096, 0x10000, 3, rw, NULL, NULL)) == -ENOMEM);
+	assert(imports == 2 && unpins == 1 && !device_refs && d.mr_count == 1 && !d.lock);
+	import_err = 0; import_err_at = 0; imports = 0;
+	ib = sn_reg_user_mr_dmabuf(&pd, 0, 4096, 0x10000, 3, rw, NULL, NULL);
+	assert(!IS_ERR(ib) && imports == 2 && import_devs[0] == &nhi_a && import_devs[1] == &nhi_b);
+	g = container_of(ib, struct sn_mr, ib);
+	assert(g->dmabuf == &import_umems[0] && g->map[0].dev == &nhi_a && !g->map[0].dmabuf);
+	assert(g->map[1].dev == &nhi_b && g->map[1].dmabuf == &import_umems[1] && g->map[1].nents == 8);
+	assert(g->map[1].sgt == &import_umems[1].umem.sgt_append.sgt && device_refs == 2);
+	unpins = 0;
+	assert(!sn_dereg_mr(ib, NULL) && unpins == 2 && !device_refs);
+	/* No NHI at all: refused, the reservation returned. */
+	system_nhi_count = 0;
+	assert(PTR_ERR(sn_reg_user_mr_dmabuf(&pd, 0, 4096, 0x10000, 3, rw, NULL, NULL)) == -ENODEV);
+	assert(d.mr_count == 1 && !d.lock);
+	d.grouped = false;
+	puts("ok 6 - GPU (DMA-BUF) MR registration: validation first, optional hints ignored, NHI attach device (grouped: every NHI), reservation and references returned on every failure");
 }
 /* v3 verbs: RDMA WRITE with immediate, receives with no scatter entry, and the
  * size rules -- above SN_MESSAGE only aligned zero-copy buffers, READs never. */

@@ -1,9 +1,12 @@
 # Rail groups: one verbs device over two Thunderbolt links, with recovery
 
-Status: **design v4, implementation starting (stage 3).** The driver still
-speaks wire v3 and gives each cable its own device. Done and validated on
-hardware: bounded data-ring batching (`b7ab7d6`), DMA stopped before flush
-CQEs (`b51fc2f`), per-cable state split into `struct sn_link` (`f6fa9df`).
+Status: **design v4, stage 3 in progress.** Wire v4 with numbered attempts,
+the link handshake and whole-attempt failover run on hardware (`2825c3e`,
+`30e29b8`, `f26f6db`), still one cable per device. Stage 3c, step 1 makes the
+kernel side link-aware (per-NHI MR mappings, per-link data planes, link
+faults); grouping itself is step 2. Earlier and validated on hardware:
+bounded data-ring batching (`b7ab7d6`), DMA stopped before flush CQEs
+(`b51fc2f`), per-cable state split into `struct sn_link` (`f6fa9df`).
 Nothing has been pushed.
 
 ## Requirements
@@ -131,10 +134,26 @@ Quarantine causes: service removal; `is_unplugged` or `native_dma_stopping`;
 a canceled slot, failed repost, CRC or overrun on any of the link's rings;
 control TX frames queued with no completion for 100 ms; a token, nonce or
 echo mismatch; `SN_LINK_DOWN` from the peer; and silence of an up link for
-1 s. Silence counts only time the local poller actually ran (a pass gap
-longer than 50 ms restarts the measurement), and silence alone never
+1 s. Silence and the TX stall count only time the local poller actually ran
+(a pass gap longer than 50 ms restarts both clocks), and neither ever
 quarantines the **last** up link: the QP's own retry budget handles a dead
-last link.
+last link, and a stall of the peer's poller, which would stall every link at
+once, must not end the session. (v4 as reviewed exempted silence only.)
+
+The platform reports link failures it sees inside a send or a ring harvest by
+marking the link **faulted**; the engine quarantines it at the start of its
+next pass, between steps, where the offline suite kills links. Sends on a
+faulted link report `-EAGAIN`, so no caller fails the QP for it, and its rings
+are no longer harvested. Without grouping, the same failures fail the QP as
+before.
+
+**MR mappings.** The two cables sit on different NHIs, so an attempt that
+fails over bursts through another device: each MR holds a mapping per NHI. A
+CPU MR maps on first use there (the first from the umem's own table, another
+from a copy, because `dma_map_sg()` writes each device's addresses into the
+entries). A grouped GPU MR is attached for every supported NHI in the system at
+registration, the only time the DMA-BUF fd is at hand. A message over 2 MiB
+can only go zero-copy, so this cannot wait for the striping stages.
 
 **Quarantine** (under `d->lock`): stop the link's four rings (`tb_ring_stop`
 joins the callbacks, so no DMA from it can land afterwards); mark it
@@ -329,6 +348,7 @@ mid `write`; pull both and re-plug both; unbind one service with its cable in.
    extension. `rail_group=0` stays the default until the hardware recovery
    gates pass.
 3. **Stage 4, three-ring striping** (second cable framed), gated on poller CPU.
-4. **Stage 5, four rings** (data on the second cable, per-NHI mappings), gated
+4. **Stage 5, four rings** (data on the second cable; per-NHI mappings came in
+   stage 3), gated
    the same way.
 5. Defaults, tuning, gufo TP2.

@@ -66,13 +66,17 @@ static void sn_ring_reap(struct sn_link *l)
  * before the unmask. */
 void sn_ring_poll_rearm(struct sn_device *d)
 {
-	struct sn_link *l = d->link;
+	unsigned int i;
 
-	if (!READ_ONCE(l->rings_started) || !l->rx_ring || !l->rx_polling ||
-	    !READ_ONCE(l->rx_poll_masked))
-		return;
-	WRITE_ONCE(l->rx_poll_masked, false);
-	tb_ring_poll_complete(l->rx_ring);
+	for (i = 0; i < SN_MAX_LINKS; i++) {
+		struct sn_link *l = READ_ONCE(d->links[i]);
+
+		if (!l || !READ_ONCE(l->rings_started) || !l->rx_ring ||
+		    !l->rx_polling || !READ_ONCE(l->rx_poll_masked))
+			continue;
+		WRITE_ONCE(l->rx_poll_masked, false);
+		tb_ring_poll_complete(l->rx_ring);
+	}
 }
 /* Advisory scheduling hint only, so it must be lock-free. The poller peeks
  * roughly once per microsecond while cold; taking ring_lock that often
@@ -85,26 +89,65 @@ static bool sn_slot_peek(struct sn_slot *s)
 {
 	return READ_ONCE(s->done);
 }
-/* Lock-free hint for the idle spin: any completed ring work pending? */
+/* Lock-free hint for the idle spin: any completed ring work pending? Runs only
+ * in the poller, which is parked while a link is unpublished. */
 bool sn_ring_pending(struct sn_device *d)
 {
-	struct sn_link *l = d->link;
+	unsigned int i;
 
-	if (!READ_ONCE(l->rings_started))
-		return false;
-	sn_ring_reap(l);
-	/* Only RX completions are latency-critical pending work. A completed TX
-	 * slot is bookkeeping: the send path reaps it before it needs the space.
-	 * Treating it as pending would pin the poller between sends. */
-	if (sn_slot_peek(&l->rx[l->rx_tail % SN_RING_SIZE]))
-		return true;
-	/* The zero-copy burst path lands on the second ring pair; the poller
-	 * must see it too or it sleeps mid-burst and pays a wake-up per frame.
-	 * Both are hints: a stale read only costs one callback-driven wake. */
-	if (READ_ONCE(d->zdata) && l->data_rx_tail != l->data_rx_head &&
-	    sn_slot_peek(&l->data_rx[l->data_rx_tail % SN_RING_SIZE]))
-		return true;
+	for (i = 0; i < SN_MAX_LINKS; i++) {
+		struct sn_link *l = READ_ONCE(d->links[i]);
+
+		if (!l || !READ_ONCE(l->rings_started))
+			continue;
+		sn_ring_reap(l);
+		/* Only RX completions are latency-critical pending work. A
+		 * completed TX slot is bookkeeping: the send path reaps it before
+		 * it needs the space. Treating it as pending would pin the poller
+		 * between sends. */
+		if (sn_slot_peek(&l->rx[l->rx_tail % SN_RING_SIZE]))
+			return true;
+		/* The zero-copy burst path lands on the second ring pair; the
+		 * poller must see it too or it sleeps mid-burst and pays a wake-up
+		 * per frame. Both are hints: a stale read only costs one
+		 * callback-driven wake. */
+		if (READ_ONCE(l->zdata) && l->data_rx_tail != l->data_rx_head &&
+		    sn_slot_peek(&l->data_rx[l->data_rx_tail % SN_RING_SIZE]))
+			return true;
+	}
 	return false;
+}
+/* Aggregate readiness: the device can carry the session while some link can.
+ * Each engine send still checks its own link (sn_link_local_ready). Alone,
+ * these are exactly the link's flags. */
+void sn_device_ready_update(struct sn_device *d)
+{
+	unsigned int i, primed = 0, started = 0, paths = 0, carrier = 0;
+	bool zdata = false;
+
+	for (i = 0; i < SN_MAX_LINKS; i++) {
+		struct sn_link *l = d->links[i];
+
+		if (!l)
+			continue;
+		primed |= l->rx_primed; started |= l->rings_started;
+		paths |= l->paths_active; carrier |= l->carrier;
+		zdata |= l->zdata;
+	}
+	d->ready.rx_primed = primed; d->ready.rings_started = started;
+	d->ready.paths_active = paths; d->ready.carrier = carrier;
+	WRITE_ONCE(d->zdata, zdata);
+	/* The kill-switches are read-only parameters, latched with the plane. */
+	d->zc_write = zdata && sn_zc_write;
+	d->zc_read = zdata && sn_zc_read;
+	d->caps = SN_CAPS_V1 | (zdata ? SN_CAP_ZDATA : 0);
+}
+int sn_link_error(struct sn_link *l, int err)
+{
+	if (!l->device->grouped)
+		return err;
+	l->faulted = true;
+	return -EAGAIN;
 }
 
 /* ---- Zero-copy data plane: header-less payload frames over a second ring
@@ -130,7 +173,7 @@ int sn_data_rings_start(struct sn_link *l)
 	int ret;
 
 	lockdep_assert_held(&d->lock);
-	if (d->zdata)
+	if (l->zdata)
 		return 0;
 	if (l->out_hop2 < 0 || l->in_hop2 < 0)
 		return -ENOMEM;
@@ -174,10 +217,8 @@ int sn_data_rings_start(struct sn_link *l)
 		return -ENOMEM;
 	if (ret)
 		return ret;	/* EAGAIN retries next pass; rings stay allocated. */
-	d->zdata = true;
-	d->zc_write = sn_zc_write;
-	d->zc_read = sn_zc_read;
-	d->caps = SN_CAPS_V1 | SN_CAP_ZDATA;
+	l->zdata = true;
+	sn_device_ready_update(d);
 	return 0;
 }
 static int sn_slots_alloc(struct sn_link *l, struct tb_ring *r, struct sn_slot *slots)
@@ -256,7 +297,7 @@ int sn_rings_start(struct sn_link *l)
 				     l->in_hop, l->rx_ring->hop);
 	if (ret) goto fail;
 	l->paths_active = true;
-	d->ready.rx_primed = d->ready.rings_started = d->ready.paths_active = 1;
+	sn_device_ready_update(d);
 	/* The zero-copy data plane starts with the control rings so the HELLO
 	 * capabilities advertise the actual local state from the first frame.
 	 * Missing second HopID/tuple slot keeps the driver staged-only. */
@@ -277,9 +318,9 @@ fail:
 void sn_peer_version_mismatch(struct sn_device *d, unsigned int version)
 {
 	if (d->version_mismatch == 1)
-		dev_warn(&d->link->service->dev,
-			 "strix_nhi: peer speaks wire version %u, this build speaks %u; refusing the session\n",
-			 version, SN_VERSION);
+		ibdev_warn(&d->ib,
+			   "strix_nhi: peer speaks wire version %u, this build speaks %u; refusing the session\n",
+			   version, SN_VERSION);
 }
 int sn_rings_stop(struct sn_link *l)
 {
@@ -287,7 +328,6 @@ int sn_rings_stop(struct sn_link *l)
 	struct tb_xdomain *xd = tb_service_parent(l->service);
 	int ret;
 
-	d->ready.paths_active = d->ready.rings_started = d->ready.rx_primed = 0;
 	/* No peer close packet. tb_ring_stop disables local DMA and synchronously
 	 * joins cancellation callbacks. Only then may staging memory be freed. */
 	/* Stop each pair only while it runs: this is retried on EAGAIN below (from
@@ -304,6 +344,8 @@ int sn_rings_stop(struct sn_link *l)
 		tb_ring_stop(l->rx_ring);
 		l->rings_started = false;
 	}
+	l->zdata = false;
+	sn_device_ready_update(d);
 	if (l->paths_active) {
 		ret = tb_xdomain_try_disable_native_paths(xd);
 		/* Core owns the exact admitted tuple. EAGAIN retains EVERY ring,
@@ -313,12 +355,9 @@ int sn_rings_stop(struct sn_link *l)
 	}
 	if (l->data_tx_ring) { tb_ring_free(l->data_tx_ring); l->data_tx_ring = NULL; }
 	if (l->data_rx_ring) { tb_ring_free(l->data_rx_ring); l->data_rx_ring = NULL; }
-	d->zdata = false;
-	d->zc_write = false;
-	d->zc_read = false;
-	d->caps = SN_CAPS_V1;
 	l->data_tx_head = l->data_tx_tail = l->data_rx_head = l->data_rx_tail = 0;
 	l->rx_primed = false;
+	sn_device_ready_update(d);
 	sn_slots_free(l->tx_ring, l->tx);
 	sn_slots_free(l->rx_ring, l->rx);
 	if (l->tx_ring) tb_ring_free(l->tx_ring);
@@ -332,7 +371,9 @@ bool sn_link_local_ready(const struct sn_link *l)
 {
 	return l && l->rings_started && l->paths_active && l->rx_primed &&
 	       !l->reset_rings && l->lstate != SN_LS_QUARANTINED &&
-	       !l->device->dead && l->device->ready.carrier;
+	       !l->device->dead && l->carrier &&
+	       /* Grouped, every link an attempt may take runs the data plane. */
+	       (l->zdata || !l->device->grouped);
 }
 /* Quarantine (protocol.c): stop the link's rings. tb_ring_stop() disables the
  * ring and joins its callbacks, so no DMA from this incarnation lands after
@@ -353,10 +394,8 @@ void sn_link_stop(struct sn_link *l)
 		tb_ring_stop(l->rx_ring);
 		l->rings_started = false;
 	}
-	if (d->link == l) {
-		d->zdata = false;
-		d->ready.rings_started = 0;
-	}
+	l->zdata = false;
+	sn_device_ready_update(d);
 }
 int sn_link_send(struct sn_link *l, struct sn_header *h, const void *payload, bool control)
 {
@@ -373,10 +412,15 @@ int sn_link_send(struct sn_link *l, struct sn_header *h, const void *payload, bo
 	lockdep_assert_held(&d->lock);
 	if (!sn_link_local_ready(l))
 		return -ENOLINK;
-	if (d->dead || l->reset_rings ||
-	    smp_load_acquire(&tb_service_parent(l->service)->native_dma_stopping) ||
-	    READ_ONCE(tb_service_parent(l->service)->is_unplugged))
+	/* Marked for quarantine at the engine's next pass: nothing more goes
+	 * out on it, and the caller waits rather than failing the QP. */
+	if (l->faulted)
+		return -EAGAIN;
+	if (d->dead || l->reset_rings)
 		return -ENOLINK;
+	if (smp_load_acquire(&tb_service_parent(l->service)->native_dma_stopping) ||
+	    READ_ONCE(tb_service_parent(l->service)->is_unplugged))
+		return sn_link_error(l, -ENOLINK);
 	/* Link frames need only the link; session handshake frames local paths;
 	 * everything else the fully established reciprocal session. */
 	if (!link && (hs ? !sn_local_ready(&d->ready) : !sn_ready(&d->ready)))
@@ -385,8 +429,9 @@ int sn_link_send(struct sn_link *l, struct sn_header *h, const void *payload, bo
 	while (l->tx_head != l->tx_tail &&
 	       sn_slot_done(l, &l->tx[l->tx_tail % SN_RING_SIZE])) {
 		if (l->tx[l->tx_tail % SN_RING_SIZE].canceled)
-			return -EIO;
+			return sn_link_error(l, -EIO);
 		l->tx_tail++;
+		l->tx_moved_ns = ktime_get_ns();
 	}
 	if (l->tx_head - l->tx_tail >= limit)
 		return -EAGAIN;
@@ -404,31 +449,38 @@ int sn_link_send(struct sn_link *l, struct sn_header *h, const void *payload, bo
 	if (!ret) {
 		u64 now = ktime_get_ns();
 
+		if (l->tx_head == l->tx_tail)
+			l->tx_moved_ns = now;	/* the stall clock starts now */
 		l->tx_head++; d->tx_frames++;
 		WRITE_ONCE(l->last_tx_ns, now);
 		/* Keepalives and handshakes are not traffic: an idle pair goes
 		 * quiet (round nineteen, and v4's periodic LINK_HELLO). */
 		if (h->opcode != SN_CREDIT && !link && !hs)
 			WRITE_ONCE(d->last_activity_ns, now);
+		return 0;
 	}
-	return ret;
+	return sn_link_error(l, ret);
 }
 unsigned int sn_link_tx_queued(struct sn_link *l)
 {
 	lockdep_assert_held(&l->device->lock);
 	while (l->tx_head != l->tx_tail &&
 	       sn_slot_done(l, &l->tx[l->tx_tail % SN_RING_SIZE]) &&
-	       !l->tx[l->tx_tail % SN_RING_SIZE].canceled)
+	       !l->tx[l->tx_tail % SN_RING_SIZE].canceled) {
 		l->tx_tail++;
+		l->tx_moved_ns = ktime_get_ns();
+	}
 	return l->tx_head - l->tx_tail;
 }
-void sn_ring_receive(struct sn_device *d)
+/* One link's control RX: hand every completed frame to the engine and repost
+ * its slot. Grouped, a damaged frame or a failed repost marks the link for
+ * quarantine and stops its harvest; alone, a damaged frame is dropped and a
+ * failed repost fails the QP, as before rail groups. */
+static void sn_link_receive(struct sn_device *d, struct sn_link *l)
 {
-	struct sn_link *l = d->link;
 	int i;
 
-	lockdep_assert_held(&d->lock);
-	if (!l->rings_started || d->dead)
+	if (!l->rings_started || l->faulted)
 		return;
 	sn_ring_reap(l);
 	for (i = 0; i < SN_RING_SIZE; i++) {
@@ -441,11 +493,29 @@ void sn_ring_receive(struct sn_device *d)
 		d->rx_frames++;
 		if (!(s->frame.flags & (RING_DESC_CRC_ERROR | RING_DESC_BUFFER_OVERRUN)))
 			sn_engine_receive(d, l, s->buffer, tb_ring_frame_size(&s->frame));
+		else if (d->grouped)
+			l->faulted = true;
 		s->frame.size = 0;
 		s->frame.flags = 0;
-		if (tb_ring_rx(l->rx_ring, &s->frame) && d->qp)
-			sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
+		if (tb_ring_rx(l->rx_ring, &s->frame)) {
+			if (d->grouped)
+				l->faulted = true;
+			else if (d->qp)
+				sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
+		}
+		/* The engine may have quarantined it, or we just marked it. */
+		if (l->faulted || !l->rings_started)
+			break;
 	}
+}
+void sn_ring_receive(struct sn_device *d)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&d->lock);
+	for (i = 0; i < SN_MAX_LINKS && !d->dead; i++)
+		if (d->links[i])
+			sn_link_receive(d, d->links[i]);
 }
 /* Bound the IRQ-disabled core-ring section; DMA lookups and slot preparation
  * happen before it. One trailing doorbell per batch instead of per frame. */
@@ -476,6 +546,7 @@ static int sn_data_burst(struct sn_link *l, struct sn_mr *mr, u64 address,
 			 u32 total, u32 *offset)
 {
 	struct sn_device *d;
+	struct sn_mr_map *map;
 	int ret;
 
 	if (!l)
@@ -483,19 +554,23 @@ static int sn_data_burst(struct sn_link *l, struct sn_mr *mr, u64 address,
 	d = l->device;
 
 	lockdep_assert_held(&d->lock);
-	if (!d->zdata || d->dead || l->reset_rings)
+	if (d->dead)
 		return -ENOLINK;
-	ret = sn_mr_ensure_mapped(d, mr);
-	if (ret)
-		return ret;
+	if (l->faulted)
+		return -EAGAIN;
+	if (!l->zdata || l->reset_rings)
+		return sn_link_error(l, -ENOLINK);
+	map = sn_mr_mapping(l, mr);
+	if (IS_ERR(map))
+		return PTR_ERR(map);
 	/* A GPU MR's mapping belongs to its exporter; never sync it here. */
 	if (!mr->dmabuf)
-		dma_sync_sg_for_device(mr->map_dev, mr->umem->sgt_append.sgt.sgl,
-			mr->umem->sgt_append.sgt.orig_nents, DMA_TO_DEVICE);
+		dma_sync_sg_for_device(map->dev, map->sgt->sgl,
+			map->sgt->orig_nents, DMA_TO_DEVICE);
 	while (l->data_tx_head != l->data_tx_tail &&
 	       sn_slot_done(l, &l->data_tx[l->data_tx_tail % SN_RING_SIZE])) {
 		if (l->data_tx[l->data_tx_tail % SN_RING_SIZE].canceled)
-			return -EIO;
+			return sn_link_error(l, -EIO);
 		l->data_tx_tail++;
 	}
 	while (*offset < total) {
@@ -508,7 +583,7 @@ static int sn_data_burst(struct sn_link *l, struct sn_mr *mr, u64 address,
 			dma_addr_t dma;
 			u32 max, size;
 
-			dma = sn_mr_dma(mr, address + *offset + bytes, &max);
+			dma = sn_mr_dma(mr, map, address + *offset + bytes, &max);
 			if (!dma || !max)
 				return -EFAULT;
 			size = min3(max, (u32)SN_FRAME, total - *offset - bytes);
@@ -526,7 +601,7 @@ static int sn_data_burst(struct sn_link *l, struct sn_mr *mr, u64 address,
 			return -EAGAIN;
 		ret = sn_data_enqueue(l->data_tx_ring, l->data_tx, l->data_tx_head, count);
 		if (ret)
-			return ret;
+			return sn_link_error(l, ret);
 		l->data_tx_head += count;
 		d->tx_frames += count;
 		*offset += bytes;
@@ -559,9 +634,15 @@ int sn_data_response_burst(struct sn_link *l, struct sn_qp *q)
  * count lands. */
 static int sn_zdata_repost(struct sn_link *l, struct sn_qp *q)
 {
+	struct sn_mr_map *map;
+
 	lockdep_assert_held(&l->device->lock);
 	if (!q->zc_mr)
 		return 0;
+	/* Mapped for this link's NHI when the landing was armed. */
+	map = sn_mr_find_map(q->zc_mr, sn_link_nhi(l));
+	if (!map)
+		return -EFAULT;
 	while (l->zdata_posted < q->zc_total &&
 	       l->data_rx_head - l->data_rx_tail < SN_RING_SIZE - 1) {
 		unsigned int count = 0;
@@ -574,7 +655,7 @@ static int sn_zdata_repost(struct sn_link *l, struct sn_qp *q)
 			dma_addr_t dma;
 			u32 max, size;
 
-			dma = sn_mr_dma(q->zc_mr, q->zc_address + l->zdata_posted + bytes, &max);
+			dma = sn_mr_dma(q->zc_mr, map, q->zc_address + l->zdata_posted + bytes, &max);
 			if (!dma || !max)
 				return -EFAULT;
 			size = min3(max, (u32)SN_FRAME, q->zc_total - l->zdata_posted - bytes);
@@ -588,7 +669,7 @@ static int sn_zdata_repost(struct sn_link *l, struct sn_qp *q)
 		}
 		ret = sn_data_enqueue(l->data_rx_ring, l->data_rx, l->data_rx_head, count);
 		if (ret)
-			return ret;
+			return sn_link_error(l, ret);
 		l->data_rx_head += count;
 		l->zdata_posted += bytes;
 	}
@@ -613,6 +694,7 @@ bool sn_data_tx_drained(struct sn_link *l)
 }
 int sn_data_recv_start(struct sn_link *l, struct sn_qp *q)
 {
+	struct sn_mr_map *map;
 	struct sn_device *d;
 	int ret;
 
@@ -620,14 +702,18 @@ int sn_data_recv_start(struct sn_link *l, struct sn_qp *q)
 		return -EINVAL;
 	d = l->device;
 	lockdep_assert_held(&d->lock);
-	ret = sn_mr_ensure_mapped(d, q->zc_mr);
-	if (ret)
-		return ret;
+	map = sn_mr_mapping(l, q->zc_mr);
+	if (IS_ERR(map))
+		return PTR_ERR(map);
 	if (!q->zc_mr->dmabuf)
-		dma_sync_sg_for_device(q->zc_mr->map_dev, q->zc_mr->umem->sgt_append.sgt.sgl,
-			q->zc_mr->umem->sgt_append.sgt.orig_nents, DMA_FROM_DEVICE);
+		dma_sync_sg_for_device(map->dev, map->sgt->sgl,
+			map->sgt->orig_nents, DMA_FROM_DEVICE);
 	l->zdata_posted = 0;
-	return sn_zdata_repost(l, q);
+	ret = sn_zdata_repost(l, q);
+	/* Grouped, a link that failed while arming is quarantined at the next
+	 * pass, which abandons this landing and restarts the attempt; the
+	 * QP is not the link's to fail. */
+	return l->faulted ? 0 : ret;
 }
 /* Abort any in-progress zero-copy burst: stop+start both data rings (stop
  * synchronously joins the cancellation callbacks), drain every completed /
@@ -637,29 +723,50 @@ int sn_data_recv_start(struct sn_link *l, struct sn_qp *q)
  * deadlock every subsequent burst. */
 void sn_data_abort(struct sn_device *d)
 {
-	struct sn_link *l = d->link;
+	unsigned int i;
 
 	lockdep_assert_held(&d->lock);
-	if (!d->zdata || !l->data_rx_ring || !l->data_tx_ring)
-		return;
-	d->zc_aborts++;
-	tb_ring_stop(l->data_tx_ring);
-	tb_ring_start(l->data_tx_ring);
-	tb_ring_stop(l->data_rx_ring);
-	tb_ring_start(l->data_rx_ring);
-	while (l->data_tx_tail != l->data_tx_head &&
-	       sn_slot_done(l, &l->data_tx[l->data_tx_tail % SN_RING_SIZE]))
-		l->data_tx_tail++;
-	while (l->data_rx_tail != l->data_rx_head &&
-	       sn_slot_done(l, &l->data_rx[l->data_rx_tail % SN_RING_SIZE]))
-		l->data_rx_tail++;
-	l->data_tx_head = l->data_tx_tail;
-	l->data_rx_head = l->data_rx_tail;
-	l->zdata_posted = 0;
+	/* Every link whose data plane runs; a quarantined link's rings are
+	 * stopped for good and never restarted here. */
+	for (i = 0; i < SN_MAX_LINKS; i++) {
+		struct sn_link *l = d->links[i];
+
+		if (!l || !l->zdata || !l->data_rx_ring || !l->data_tx_ring)
+			continue;
+		d->zc_aborts++;
+		tb_ring_stop(l->data_tx_ring);
+		tb_ring_start(l->data_tx_ring);
+		tb_ring_stop(l->data_rx_ring);
+		tb_ring_start(l->data_rx_ring);
+		while (l->data_tx_tail != l->data_tx_head &&
+		       sn_slot_done(l, &l->data_tx[l->data_tx_tail % SN_RING_SIZE]))
+			l->data_tx_tail++;
+		while (l->data_rx_tail != l->data_rx_head &&
+		       sn_slot_done(l, &l->data_rx[l->data_rx_tail % SN_RING_SIZE]))
+			l->data_rx_tail++;
+		l->data_tx_head = l->data_tx_tail;
+		l->data_rx_head = l->data_rx_tail;
+		l->zdata_posted = 0;
+	}
+}
+/* The link a snapshot describes: the QP's landing or attempt link, else the
+ * first the device has. */
+static struct sn_link *sn_snap_link(struct sn_device *d, struct sn_qp *q)
+{
+	unsigned int i;
+
+	if (q && q->zc_link)
+		return q->zc_link;
+	if (q && q->tx_link)
+		return q->tx_link;
+	for (i = 0; i < SN_MAX_LINKS; i++)
+		if (d->links[i])
+			return d->links[i];
+	return NULL;
 }
 void sn_stall_snapshot(struct sn_device *d, struct sn_qp *q, int status)
 {
-	struct sn_link *l = d->link;
+	struct sn_link *l = sn_snap_link(d, q);
 	struct sn_stall_snap *s = status == SN_SNAP_BURST ? &d->snap_burst :
 				  status < 0 ? &d->snap_tmo :
 				  status ? &d->snap_err : &d->snap_drain;
@@ -673,9 +780,11 @@ void sn_stall_snapshot(struct sn_device *d, struct sn_qp *q, int status)
 	s->count = count; s->at_ns = now; s->status = status;
 	s->since_land_ns = d->last_land_ns ? now - d->last_land_ns : 0;
 	s->max_pass_gap_ns = d->max_pass_gap_ns;
-	s->data_tx_head = l->data_tx_head; s->data_tx_tail = l->data_tx_tail;
-	s->data_rx_head = l->data_rx_head; s->data_rx_tail = l->data_rx_tail;
-	s->zdata_posted = l->zdata_posted;
+	if (l) {
+		s->data_tx_head = l->data_tx_head; s->data_tx_tail = l->data_tx_tail;
+		s->data_rx_head = l->data_rx_head; s->data_rx_tail = l->data_rx_tail;
+		s->zdata_posted = l->zdata_posted;
+	}
 	if (q) {
 		s->qp = true;
 		s->zc_received = q->zc_received; s->zc_total = q->zc_total;
@@ -687,17 +796,16 @@ void sn_stall_snapshot(struct sn_device *d, struct sn_qp *q, int status)
 		s->response_fallback = q->response_fallback;
 		s->response_offset = q->response_offset;
 	}
-	rings = d->zdata && !d->dead && l->data_tx_ring && l->data_rx_ring;
+	rings = l && l->zdata && !d->dead && l->data_tx_ring && l->data_rx_ring;
 	s->tx_ret = rings ? tb_ring_get_stats(l->data_tx_ring, &s->tx) : -ENODEV;
 	s->rx_ret = rings ? tb_ring_get_stats(l->data_rx_ring, &s->rx) : -ENODEV;
 }
-void sn_data_receive(struct sn_device *d)
+/* One link's data RX: count landed bytes into the expected burst. */
+static void sn_link_data_receive(struct sn_device *d, struct sn_link *l)
 {
-	struct sn_link *l = d->link;
 	int i;
 
-	lockdep_assert_held(&d->lock);
-	if (!d->zdata || d->dead)
+	if (!l->zdata || l->faulted)
 		return;
 	for (i = 0; i < SN_RING_SIZE; i++) {
 		struct sn_slot *s = &l->data_rx[l->data_rx_tail % SN_RING_SIZE];
@@ -709,7 +817,12 @@ void sn_data_receive(struct sn_device *d)
 		dma_rmb();
 		size = tb_ring_frame_size(&s->frame);
 		if (s->frame.flags & (RING_DESC_CRC_ERROR | RING_DESC_BUFFER_OVERRUN)) {
-			/* E2E makes this unreachable; byte accounting cannot recover. */
+			/* E2E makes this unreachable; byte accounting cannot
+			 * recover. Grouped, the attempt restarts on another link. */
+			if (d->grouped) {
+				l->faulted = true;
+				return;
+			}
 			if (d->qp)
 				sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
 			continue;
@@ -735,16 +848,27 @@ void sn_data_receive(struct sn_device *d)
 			 * byte count makes the placement visible. */
 			if (d->qp->zc_received + size == d->qp->zc_total) {
 				struct sn_mr *m = d->qp->zc_mr;
+				struct sn_mr_map *map = m ? sn_mr_find_map(m, sn_link_nhi(l)) : NULL;
 
-				if (m && m->map_nents && !m->dmabuf)
-					dma_sync_sg_for_cpu(m->map_dev,
-						m->umem->sgt_append.sgt.sgl,
-						m->umem->sgt_append.sgt.orig_nents,
-						DMA_FROM_DEVICE);
+				if (map && !m->dmabuf)
+					dma_sync_sg_for_cpu(map->dev, map->sgt->sgl,
+						map->sgt->orig_nents, DMA_FROM_DEVICE);
 			}
 			sn_engine_zc_bytes(d->qp, size);
+			/* The engine may have stopped this link meanwhile. */
+			if (l->faulted || !l->zdata)
+				return;
 		}
 	}
 	if (d->qp && d->qp->zc_expect && d->qp->zc_link == l)
 		sn_zdata_repost(l, d->qp);
+}
+void sn_data_receive(struct sn_device *d)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&d->lock);
+	for (i = 0; i < SN_MAX_LINKS && !d->dead; i++)
+		if (d->links[i])
+			sn_link_data_receive(d, d->links[i]);
 }
