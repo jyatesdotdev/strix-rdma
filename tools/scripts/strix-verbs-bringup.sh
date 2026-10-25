@@ -155,6 +155,42 @@ wait_active() {
     return 3
 }
 
+# Without rail_group each cable is its own device, named strix_nhiN in probe
+# order, and the two hosts can probe in different orders: then strix_nhi0 names
+# different cables on the two hosts and nothing pairs (seen 2026-10-25). With
+# two or more devices, name them in their cables' domain order instead
+# (strix_nhi0 on the lowest domain), so a name is the same cable on both hosts.
+# A rail group (one device, faux parent) is left alone, as is anything
+# ambiguous (two cables on one domain, rdma tool missing).
+name_by_cable() {
+    local bound i j d svc dom n=0 rank
+    local -a devs=() doms=() sorted=()
+    command -v rdma >/dev/null || { log "note: no rdma tool; devices keep their probe-order names"; return 0; }
+    bound=$(ls -d /sys/bus/thunderbolt/drivers/strix_nhi/*-*.* 2>/dev/null | wc -l)
+    for i in $(seq 1 10); do
+        [ "$(ls -d /sys/class/infiniband/strix_nhi* 2>/dev/null | wc -l)" -ge "$bound" ] && break
+        sleep 1
+    done
+    for d in /sys/class/infiniband/strix_nhi*; do
+        [ -e "$d" ] || return 0
+        svc=$(basename "$(readlink -f "$d/device")")
+        case "$svc" in [0-9]*-*.*) ;; *) return 0 ;; esac
+        dom=${svc%%-*}
+        case " ${doms[*]} " in *" $dom "*) log "note: two cables on domain $dom; probe-order names kept"; return 0 ;; esac
+        devs+=("$(basename "$d")"); doms+=("$dom")
+    done
+    [ "${#devs[@]}" -ge 2 ] || return 0
+    sorted=($(printf '%s\n' "${doms[@]}" | sort -n))
+    for i in "${!devs[@]}"; do
+        for j in "${!sorted[@]}"; do [ "${sorted[$j]}" = "${doms[$i]}" ] && rank[$i]=$j; done
+        [ "${devs[$i]}" = "strix_nhi${rank[$i]}" ] || n=$((n + 1))
+    done
+    [ "$n" = 0 ] && return 0
+    for i in "${!devs[@]}"; do rdma dev set "${devs[$i]}" name "strixtmp${rank[$i]}"; done
+    for i in "${!devs[@]}"; do rdma dev set "strixtmp${rank[$i]}" name "strix_nhi${rank[$i]}"; done
+    log "ok: devices named in cable domain order (strix_nhi0 on the lowest domain)"
+}
+
 report_zdata() {
     # zdata=1 means the second path tuple enabled and the zero-copy data rings
     # are live; zdata=0 means staged-only (usually a missing second HopID).
@@ -194,6 +230,7 @@ reload_thunderbolt_core
 verify_core
 wait_xdomain
 load_verbs
+name_by_cable
 rc=0
 wait_active || rc=$?
 if [ "$rc" -eq 0 ]; then
