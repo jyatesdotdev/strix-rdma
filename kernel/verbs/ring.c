@@ -44,12 +44,11 @@ static void sn_rx_start_poll(void *data)
  * as sn_ring_callback() would. Runs only in the poller thread, which alone
  * starts and stops the rings, so the ring cannot go away underneath it; frames
  * still in flight at a ring stop are cancelled through the callback as before. */
-static void sn_ring_reap(struct sn_link *l)
+static bool sn_ring_take(struct sn_link *l)
 {
 	struct ring_frame *f;
+	bool any = false;
 
-	if (!READ_ONCE(l->rings_started) || !l->rx_ring || !l->rx_polling)
-		return;
 	while ((f = tb_ring_poll(l->rx_ring))) {
 		struct sn_slot *s = container_of(f, struct sn_slot, frame);
 		unsigned long flags;
@@ -58,7 +57,42 @@ static void sn_ring_reap(struct sn_link *l)
 		s->canceled = false;
 		s->done = true;
 		spin_unlock_irqrestore(&l->ring_lock, flags);
+		any = true;
 	}
+	return any;
+}
+/* Grouped, a link idle this long goes back to its interrupt: the poller spins
+ * for the link that carries traffic, and polling an idle one beside it cost
+ * the bulk path ~7% (2026-10-25, grouped boot 2). */
+#define SN_RX_IDLE_NS (1000 * 1000)
+static void sn_ring_reap(struct sn_link *l)
+{
+	struct sn_device *d;
+
+	if (!READ_ONCE(l->rings_started) || !l->rx_ring || !l->rx_polling)
+		return;
+	d = l->device;
+	if (!d->grouped) {
+		sn_ring_take(l);
+		return;
+	}
+	/* Unmasked, the ring's next frame raises its interrupt, which masks it
+	 * again and wakes us (sn_rx_start_poll): nothing to poll until then. */
+	if (!READ_ONCE(l->rx_poll_masked))
+		return;
+	if (sn_ring_take(l)) {
+		l->rx_seen_ns = READ_ONCE(d->last_pass_ns);
+		return;
+	}
+	if (READ_ONCE(d->last_pass_ns) - l->rx_seen_ns < SN_RX_IDLE_NS)
+		return;
+	/* Idle: unmask, then look once more for a frame that completed before
+	 * the unmask, which raises nothing. The flag is cleared first, so an
+	 * interrupt right after the unmask re-arms it. */
+	WRITE_ONCE(l->rx_poll_masked, false);
+	tb_ring_poll_complete(l->rx_ring);
+	if (sn_ring_take(l))
+		l->rx_seen_ns = READ_ONCE(d->last_pass_ns);
 }
 /* Before the poller sleeps: unmask the RX interrupt so the next frame wakes
  * it. The flag is cleared first, so an interrupt right after the unmask
@@ -76,6 +110,10 @@ void sn_ring_poll_rearm(struct sn_device *d)
 			continue;
 		WRITE_ONCE(l->rx_poll_masked, false);
 		tb_ring_poll_complete(l->rx_ring);
+		/* Grouped, sn_ring_reap() skips an unmasked ring, so the caller's
+		 * look for frames that beat the unmask is made here. */
+		if (l->device->grouped)
+			sn_ring_take(l);
 	}
 }
 /* Advisory scheduling hint only, so it must be lock-free. The poller peeks
@@ -430,8 +468,10 @@ static bool sn_link_tx_reap(struct sn_link *l)
 		l->tx_tail++;
 		reaped = true;
 	}
+	/* The pass's start is close enough for a 100 ms diagnostic, and costs
+	 * no clock read per reap (one per stripe frame, before this). */
 	if (reaped)
-		l->tx_moved_ns = ktime_get_ns();
+		l->tx_moved_ns = READ_ONCE(l->device->last_pass_ns);
 	return canceled;
 }
 int sn_link_send(struct sn_link *l, struct sn_header *h, const void *payload, bool control)
@@ -666,8 +706,9 @@ static int sn_zdata_repost(struct sn_link *l, struct sn_qp *q)
 	lockdep_assert_held(&l->device->lock);
 	if (!q->zc_mr)
 		return 0;
-	/* Mapped for this link's NHI when the landing was armed. */
-	map = sn_mr_find_map(q->zc_mr, sn_link_nhi(l));
+	/* Mapped for this link's NHI when the landing was armed, and cached
+	 * then: this runs every pass while a burst lands. */
+	map = l->zdata_map_mr == q->zc_mr ? l->zdata_map : sn_mr_find_map(q->zc_mr, sn_link_nhi(l));
 	if (!map)
 		return -EFAULT;
 	while (l->zdata_posted < q->zc_total &&
@@ -735,6 +776,7 @@ int sn_data_recv_start(struct sn_link *l, struct sn_qp *q)
 	if (!q->zc_mr->dmabuf)
 		dma_sync_sg_for_device(map->dev, map->sgt->sgl,
 			map->sgt->orig_nents, DMA_FROM_DEVICE);
+	l->zdata_map = map; l->zdata_map_mr = q->zc_mr;
 	l->zdata_posted = 0;
 	ret = sn_zdata_repost(l, q);
 	/* Grouped, a link that failed while arming is quarantined at the next
@@ -832,7 +874,8 @@ static void sn_link_data_receive(struct sn_device *d, struct sn_link *l)
 {
 	int i;
 
-	if (!l->zdata || l->faulted)
+	/* Nothing posted, nothing can land: no slot lock per pass. */
+	if (!l->zdata || l->faulted || l->data_rx_head == l->data_rx_tail)
 		return;
 	for (i = 0; i < SN_RING_SIZE; i++) {
 		struct sn_slot *s = &l->data_rx[l->data_rx_tail % SN_RING_SIZE];
@@ -875,7 +918,8 @@ static void sn_link_data_receive(struct sn_device *d, struct sn_link *l)
 			 * byte count makes the placement visible. */
 			if (d->qp->zc_received + size == d->qp->zc_total) {
 				struct sn_mr *m = d->qp->zc_mr;
-				struct sn_mr_map *map = m ? sn_mr_find_map(m, sn_link_nhi(l)) : NULL;
+				struct sn_mr_map *map = !m ? NULL : l->zdata_map_mr == m ?
+					l->zdata_map : sn_mr_find_map(m, sn_link_nhi(l));
 
 				if (map && !m->dmabuf)
 					dma_sync_sg_for_cpu(map->dev, map->sgt->sgl,

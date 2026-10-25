@@ -57,6 +57,8 @@ struct sn_device {
 struct sn_link {
     struct sn_device *device;
     bool reset_rings, zdata, faulted;
+    struct sn_mr *zdata_map_mr;
+    struct sn_mr_map *zdata_map;
     struct tb_ring *data_tx_ring, *data_rx_ring;
     struct sn_slot data_tx[SN_RING_SIZE], data_rx[SN_RING_SIZE];
     unsigned int data_tx_head, data_tx_tail, data_rx_head, data_rx_tail;

@@ -270,6 +270,13 @@ struct sn_link {
 	bool rx_polling;
 	/* keepalive_us: when the control TX ring last sent anything. */
 	u64 last_tx_ns;
+	/* Grouped: the pass in which the control RX ring last yielded a frame;
+	 * idle SN_RX_IDLE_NS, it goes back to its interrupt (ring.c). */
+	u64 rx_seen_ns;
+	/* The current landing's MR and its mapping for this link's NHI, cached
+	 * by sn_data_recv_start for the per-pass reposts. Non-owning. */
+	struct sn_mr *zdata_map_mr;
+	struct sn_mr_map *zdata_map;
 	struct tb_ring *tx_ring, *rx_ring;
 	struct sn_slot tx[SN_RING_SIZE], rx[SN_RING_SIZE];
 	unsigned int tx_head, tx_tail, rx_tail;
