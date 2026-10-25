@@ -8,10 +8,12 @@ baseline (SEND ×5 1,940–1,944, WRITE ×5 1,907–1,915 MiB/s); failover byte-
 on an unbind of the carrying link, a fault marked on the receiver, and a fault
 on the sender's link with a burst in flight (the operation restarted on the
 other cable); detach of a quarantined link under traffic; grouped shutdown.
-Rail groups off: every gate and the recovery gates on the same build. **Not
-yet done:** pulling and re-plugging cables (someone at the machines), so
-requirement 2 (re-plug rejoins) is untested on hardware. Nothing has been
-pushed.
+Rail groups off: every gate and the recovery gates on the same build. **Cable
+pulls (2026-10-25):** requirement 1 held for every pull, idle, during a
+verified transfer and with a write in flight; requirement 4 held; requirement
+2 held after idle and between-operation pulls (rejoin in about 1 s) but **not
+after a pull that cut a heavy burst**: that cable's DMA path stayed dead across
+re-plugs until a power cycle (LOG.md). Nothing has been pushed.
 
 ## Requirements
 

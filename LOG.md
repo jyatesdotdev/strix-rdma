@@ -1,6 +1,43 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-10-25 — rail groups: cable pulls on hardware; a mid-burst pull wedges that cable's path
+- Grouped boot (`1802cf2`, `rail_group=1`), someone at the machines. **Pull 1**,
+  idle, cable 0-2: both hosts detached it in the same second ("left
+  strix_nhi0"), the device stayed ACTIVE on 1-2, smoke/write/read byte-exact.
+  **Re-plug 1:** rejoined the same device as link 1 about 1 s after the XDomain
+  reappeared (requirement 2). **Pull 2**, cable 1-2 during a verified `write
+  10000`: all 83.9 GB placed and verified on both ends, no QP error; traffic
+  moved to the re-plugged 0-2 (it landed between operations,
+  `attempts_restarted` 0). **Re-plug 2:** rejoined in about 1 s. **Pull 3**,
+  cable 1-2 under `ib_write_bw` (4 MiB, writes always in flight): the
+  operation in flight restarted on 0-2 (`attempts_restarted` 1, peer
+  `attempts_superseded` 1; max2 saw the link fail before the removal,
+  `link_faults` 1), `perftest` ran its 90 s to rc 0 at 2,151 MiB/s average.
+  No kernel messages through all of this.
+- **Re-plug 3 did not rejoin.** Cable 1-2 attached as link 0 on both hosts but
+  stayed "associating": neither side heard the other's LINK_HELLO. The
+  domain-1 NHI's ring vectors (70–73) stopped counting at the moment of pull 3
+  on both hosts, TX completions included, while its hot-plug vectors counted
+  the plug events; no kernel error. A second re-plug: the same. That is the
+  router/NHI DMA-path wedge class (`tools/scripts/strix-verbs-bringup.sh`),
+  here after a pull in the middle of heavy bursts, surviving XDomain
+  re-creation. An idle-time and a between-operations pull re-plugged cleanly.
+- **Pull 0-2, the last usable cable:** both ports went DOWN, the session ended
+  (requirement 4); the device stayed, holding the stuck link. **Re-plug:**
+  0-2 rejoined, the session came back (ACTIVE about 20 s after the plug),
+  smoke/write/read byte-exact.
+- **Recovery:** a clean power-off (grouped shutdown captured on netconsole:
+  every link "poller and rings stopped, path release 0") and power-on, no AC
+  pull needed: both cables linked at boot, default mode came up with both
+  ports ACTIVE (named in domain order by the fixed bring-up, `9e15c44`), and
+  both cables passed smoke/write/read byte-exact. Both gufo servers ready.
+- **Open:** a pull mid-burst can leave that cable's DMA path dead until a
+  power cycle, so requirement 2 holds only for pulls that do not cut a heavy
+  burst. The QP itself survived every pull. Next: find what the wedge leaves
+  behind (router path config vs NHI ring state), and whether the abandoned
+  data ring's in-flight DMA at removal is the trigger.
+
 ## 2026-10-25 — rail groups 3c: link-aware kernel on hardware; grouping written and reviewed
 - **3c step 1 (`3c39e1d`) on hardware**, fresh reboot (shutdown capture armed,
   both hosts came back): per-NHI MR mappings, per-link data planes, link
