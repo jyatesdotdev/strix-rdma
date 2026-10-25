@@ -229,6 +229,23 @@ out-of-tree reproduction; the executed build used an owned in-container tree.
   `stripe_inflight` bounds the stripe frames queued on the control TX ring.
   `stripe_ops`, `stripe_tx_bytes` and `stripe_rx_bytes` count them. Round
   twenty-one.
+- `rail_group` (0444, default off; **experimental, set on both hosts**): the
+  cables to one peer host form one device (`docs/RAIL_GROUP.md`), named
+  `strix_nhiN` as usual but parented on a faux device
+  `/sys/devices/faux/strix_nhi-<peer token>-<serial>`, with GIDs from the
+  module instance tokens. It survives losing either cable: the operation in
+  flight restarts on the other (whole-attempt failover) and the QP carries
+  on; only losing every cable ends the session. A grouped host waits for its
+  peer's instance token, which only a grouped peer publishes, and says so
+  after 5 s. It refuses to run beside thunderbolt-net. The provider accepts
+  the faux parent. A link that fails with its cable in stays out until its
+  services are re-probed (re-plug); nothing restarts in place.
+  `native_stats` shows `grouped`, the link counters (`link_quarantines`,
+  `link_silences`, `link_tx_stalls`, `link_faults`, `attempts_superseded`,
+  `link_attaches`, `link_detaches`) and one `linkN` line per slot.
+- `link_fault` (0644, default 0): diagnostic; writing N marks link slot N-1
+  of the next grouped device to pass as failed, once, as if its ring had.
+  The link is quarantined until re-plug; the QP carries on over the other.
 
 The reference consumer is a Linux ROCm tensor-parallel RoCE transport header:
 two 8 MiB LOCAL_WRITE-only MRs, window4/2 MiB, shared CQ8, access_flags0 and read

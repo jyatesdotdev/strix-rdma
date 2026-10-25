@@ -81,6 +81,7 @@ struct sn_qp {
 	u8 zc_send_fault;
 	bool zc_ready_held;
 	struct sn_header zc_held_header;
+	struct sn_link *zc_held_link;
 	u64 zc_tx_moved_ns, zc_rx_moved_ns;
 	bool zc_tx_stall_noted, zc_rx_stall_noted;
 };
@@ -96,10 +97,10 @@ struct sn_link {
 	u64 next_link_hello, last_rx_ns;
 	struct sn_header control[SN_CONTROL_SLOTS];
 	unsigned int control_head, control_count;
-	u64 down_n, down_p, next_down;
-	bool down_pending;
 	bool faulted;		/* the platform saw it fail (grouped) */
+	bool fault_on_send;	/* model: the next send on it fails, as ring.c marks it */
 	u64 tx_moved_ns;	/* last TX completion, or empty -> queued */
+	u64 tx_done_ns;		/* last TX completion */
 	/* Model: rings up, rings stopped (quarantine), its TX packet queue. */
 	bool ready, stopped;
 	struct packet *packets;
@@ -107,6 +108,7 @@ struct sn_link {
 	struct packet own_packets[SN_RING_SIZE];
 	unsigned int own_head, own_count;
 };
+struct sn_down { u64 n, p, next; bool pending; };
 struct sn_device {
 	struct sn_qp *qp;
 	struct sn_readiness ready;
@@ -119,6 +121,8 @@ struct sn_device {
 	struct sn_link link_storage[SN_MAX_LINKS];
 	u64 token_hi, token_lo, peer_token_hi, peer_token_lo, link_quarantines;
 	u64 link_silences, attempts_superseded, last_engine_ns, link_faults, link_tx_stalls;
+	struct sn_down downs[SN_DOWN_SLOTS];
+	unsigned int down_evict;
 	struct sn_mr mr[2];
 	struct packet packets[SN_RING_SIZE];
 	unsigned int head, count, sends, recvs, errors, placements, read_samples;
@@ -242,6 +246,7 @@ static int sn_link_send(struct sn_link *l, struct sn_header *h, const void *payl
 
 	if (!sn_link_local_ready(l)) return -ENOLINK;
 	if (l->faulted) return -EAGAIN;	/* as ring.c: quarantined at the next pass */
+	if (l->fault_on_send) { l->fault_on_send = false; l->faulted = true; return -EAGAIN; }
 	d = l->device;
 	if (!link && (hs ? !sn_local_ready(&d->ready) : !sn_ready(&d->ready))) return -ENOLINK;
 	if (*l->count >= limit) return -EAGAIN;
@@ -293,9 +298,19 @@ static const void *sn_mr_cpu(struct sn_mr *m, u64 address) { return m->data + (a
 /* A frame lands only on a running link pair whose receiving end holds the
  * landing: otherwise it is lost, as on a stopped ring or a ring with nothing
  * posted. */
+/* A link's idx is its cable: the two hosts may hold their cables in
+ * different slots, as rendezvous order decides on hardware. */
+static struct sn_link *by_cable(struct sn_device *d, unsigned int cable)
+{
+	unsigned int i;
+
+	for (i = 0; i < SN_MAX_LINKS; i++)
+		if (d->links[i] && d->links[i]->idx == cable) return d->links[i];
+	return NULL;
+}
 static bool land_ok(struct sn_device *p, unsigned int link)
 {
-	struct sn_link *pl = p->links[link];
+	struct sn_link *pl = by_cable(p, link);
 
 	return p->qp->zc_expect && pl && !pl->stopped && p->zc_land_link == link;
 }
@@ -314,7 +329,7 @@ static int sn_data_burst(struct sn_device *d, unsigned int link, struct sn_mr *m
 		d->zc_tx_stranded = true; *offset = total; return 0;
 	}
 	if (d->zc_stall_after && n > d->zc_stall_after) n = d->zc_stall_after;
-	if (d->links[link]->stopped) return -ENOLINK;
+	if (by_cable(d, link)->stopped) return -ENOLINK;
 	if (!land_ok(p, link)) { *offset = total; return 0; }
 	if (d->zc_defer) {
 		unsigned idx = d->inflight_count;
@@ -356,8 +371,9 @@ int sn_data_response_burst(struct sn_link *l, struct sn_qp *q)
 }
 int sn_data_recv_start(struct sn_link *l, struct sn_qp *q)
 {
-	struct sn_device *d = l->device;
-	assert(q->zc_mr);
+	struct sn_device *d;
+	assert(l && q->zc_mr);		/* the kernel returns -EINVAL and fails the QP */
+	d = l->device;
 	d->zc_land_mr = q->zc_mr; d->zc_land_addr = q->zc_address;
 	d->zc_land_len = q->zc_total; d->zc_land_landed = 0;
 	d->zc_land_link = l->idx;
@@ -501,9 +517,10 @@ static void deliver(struct sn_device *from, struct sn_device *to, int *drop_opco
 	unsigned int i;
 
 	for (i = 0; i < SN_MAX_LINKS; i++) {
-		struct sn_link *fl = from->links[i], *tl = to->links[i];
+		struct sn_link *fl = from->links[i], *tl;
 
 		if (!fl) continue;
+		tl = by_cable(to, fl->idx);
 		while (*fl->count) {
 			struct packet *p = &fl->packets[*fl->head];
 			if (drop_opcode && *drop_opcode == p->data[8]) *drop_opcode = 0;
@@ -512,7 +529,7 @@ static void deliver(struct sn_device *from, struct sn_device *to, int *drop_opco
 			 * no longer harvested and its ring stops at quarantine. */
 			else if (tl && !tl->stopped && !tl->faulted) sn_engine_receive(to, tl, p->data, p->bytes);
 			*fl->head = (*fl->head + 1) % SN_RING_SIZE; (*fl->count)--;
-			fl->tx_moved_ns = now;		/* TX completion */
+			fl->tx_moved_ns = fl->tx_done_ns = now;	/* TX completion */
 		}
 	}
 }
@@ -2486,6 +2503,14 @@ static void test_link_quarantine_causes(void)
 	puts("ok 55 - v4 quarantine: a peer nonce change, a foreign echo or another peer's token stops the link for good; the last link ends the session");
 }
 /* ---- two links: whole-attempt failover ---- */
+static bool downs_pending(const struct sn_device *d)
+{
+	unsigned int i;
+
+	for (i = 0; i < SN_DOWN_SLOTS; i++)
+		if (d->downs[i].pending) return true;
+	return false;
+}
 static void add_link(struct sn_device *d, u32 qpn, u32 peer_qpn)
 {
 	struct sn_link *l = &d->link_storage[1];
@@ -2588,7 +2613,7 @@ static void test_failover_every_point(void)
 				/* Both ends end up with the cable quarantined, the notice acknowledged. */
 				fo_run(a, b, 2, 400);
 				assert(a->links[0]->lstate == SN_LS_QUARANTINED && b->links[0]->lstate == SN_LS_QUARANTINED);
-				assert(!a->links[0]->down_pending && !b->links[0]->down_pending);
+				assert(!downs_pending(a) && !downs_pending(b));
 				if (det >= 4) assert((det == 4 ? a : b)->link_faults == 1);
 				assert(a->links[1]->lstate != SN_LS_QUARANTINED && b->links[1]->lstate != SN_LS_QUARANTINED);
 				/* The QP lives on: the next operation completes on the other cable. */
@@ -2672,16 +2697,209 @@ static void test_link_tx_stall(void)
 	assert(b->links[0]->lstate == SN_LS_QUARANTINED && i < 10);
 	assert(a->links[1]->lstate != SN_LS_QUARANTINED && !a->errors && !b->errors);
 	release(a); release(b);
+	/* A stalled peer poller stalls both links: neither qualifies. */
+	a = pair2(&b);
+	for (i = 0; i < 300; i++) {
+		now += 1000000;
+		sn_engine_progress(a);			/* b takes nothing for 300 ms */
+	}
+	assert(a->links[0]->lstate != SN_LS_QUARANTINED && a->links[1]->lstate != SN_LS_QUARANTINED);
+	assert(!a->link_tx_stalls);
+	release(a); release(b);
 	/* The last link is never quarantined for it. */
 	a = endpoint(10, 20, 100, 200);
 	for (i = 0; i < 500; i++) { now += 1000000; sn_engine_progress(a); }
 	assert(a->links[0]->lstate != SN_LS_QUARANTINED && !a->link_tx_stalls);
 	release(a);
-	puts("ok 60 - a stalled control TX ring quarantines its link after 100 ms, the peer following; never the last link");
+	puts("ok 60 - a stalled control TX ring quarantines its link after 100 ms while another link moves, the peer following; not when the peer stalls every link; never the last link");
+}
+/* A link whose service is removed mid-operation (grouped detach), on either
+ * side: the operation completes over the other link, the peer quarantines its
+ * end, and the notice is resent from the device until acknowledged although
+ * the link is gone. */
+static void test_link_detach(void)
+{
+	unsigned int c, k, side;
+
+	for (c = 0; c < FO_CASES; c++) {
+		for (k = 0; k < 6; k++) {
+			for (side = 0; side < 2; side++) {
+				struct sn_device *b, *a = pair2(&b), *x;
+				struct sn_link *gone;
+
+				a->zc_defer = b->zc_defer = 64 * 1024;
+				sn_stripe_percent = c == FO_WRITE_STRIPED ? 50 : 0;
+				fo_post(a, b, c, (u8)(0x60 + k));
+				fo_run(a, b, 1, k);
+				x = side ? b : a; gone = x->links[0];
+				sn_link_detach(x, gone);
+				assert(!x->links[0] && gone->lstate == SN_LS_QUARANTINED && gone->stopped);
+				assert(downs_pending(x) || !gone->peer_nonce);
+				/* The notice may be lost once: it is resent. */
+				x->lose_link_down = true; step(a, b, NULL, NULL); x->lose_link_down = false;
+				fo_run(a, b, 1, 3000);
+				assert(a->sends == 1 && !a->errors && !b->errors && fo_placed(a, b, c, (u8)(0x60 + k)));
+				fo_run(a, b, 2, 400);
+				assert((side ? a : b)->links[0]->lstate == SN_LS_QUARANTINED);
+				assert(!downs_pending(a) && !downs_pending(b));
+				fo_post(a, b, c, 0x7e);
+				fo_run(a, b, 2, 3000);
+				assert(a->sends == 2 && !a->errors && !b->errors && fo_placed(a, b, c, 0x7e));
+				release(a); release(b);
+			}
+		}
+	}
+	sn_stripe_percent = 0;
+	/* Detaching the last link ends the session. */
+	{
+		struct sn_device *b, *a = pair2(&b);
+
+		sn_link_detach(a, a->links[0]);
+		assert(!a->errors);
+		sn_link_detach(a, a->links[1]);
+		assert(!a->links[0] && !a->links[1] && a->errors && a->qp->attr.qp_state == IB_QPS_ERR);
+		release(a); release(b);
+	}
+	puts("ok 61 - a link detached mid-operation on either side: the operation completes over the other, the peer follows, the notice outlives the link; the last link ends the session");
+}
+/* Our zero-copy READ owns the landing zone and the peer's zero-copy WRITE
+ * that crossed it is held; then their shared link dies, after each later step
+ * and with each detection. The READ restarts as a new attempt, the held WRITE
+ * is dropped and the peer restarts it on the live link: both complete. */
+static void test_failover_held_descriptor(void)
+{
+	unsigned int k, det, i, runs = 0, variant;
+
+	/* variant bit 0: b holds its cables in the other slot order, so each
+	 * host sends on a different cable; bit 1: the other cable dies. */
+	for (variant = 0; variant < 4; variant++)
+	for (k = 0; k < 40; k++) {
+		for (det = 0; det < 5; det++) {
+			struct sn_device *b, *a = pair2(&b);
+			unsigned int dead = variant >> 1;
+			struct sn_link *ad, *bd;
+
+			if (variant & 1) {
+				struct sn_link *t = b->links[0];
+
+				b->links[0] = b->links[1]; b->links[1] = t;
+			}
+			ad = by_cable(a, dead); bd = by_cable(b, dead);
+
+			a->zc_defer = b->zc_defer = 64 * 1024;
+			memset(b->mr[1].data, 0xa1, SN_MESSAGE);	/* a's READ source */
+			memset(b->mr[0].data, 0xb2, SN_MESSAGE);	/* b's WRITE source */
+			post(a, SN_READ, SN_MESSAGE);
+			sn_engine_progress(a);
+			post(b, SN_WRITE, SN_MESSAGE);
+			sn_engine_progress(b);
+			deliver(b, a, NULL);
+			assert(a->qp->zc_held && a->qp->zc_held_link == by_cable(a, b->links[0]->idx));
+			deliver(a, b, NULL);
+			for (i = 0; i < k; i++) { step(a, b, NULL, NULL); flush_inflight(a); flush_inflight(b); }
+			if (det == 3) ad->faulted = true;
+			else if (det == 4) bd->faulted = true;
+			else {
+				if (det != 1) sn_link_quarantine(a, ad);
+				if (det != 0) sn_link_quarantine(b, bd);
+			}
+			for (i = 0; i < 3000 && (a->sends < 1 || b->sends < 1) && !a->errors && !b->errors; i++) {
+				step(a, b, NULL, NULL); flush_inflight(a); flush_inflight(b);
+			}
+			if (a->sends != 1 || b->sends != 1 || a->errors || b->errors) {
+				fprintf(stderr, "held descriptor: variant %u, cable died after %u steps, detection %u: sends %u/%u errors %u/%u last %d/%d\n",
+					variant, k, det, a->sends, b->sends, a->errors, b->errors, a->last_error, b->last_error);
+				for (i = 0; i < 2; i++) {
+					struct sn_device *x = i ? b : a; struct sn_qp *q = x->qp;
+					fprintf(stderr, " %c: active %d attempt %u sq %u zc_state %u zc_expect %d armed %d held %d zc_link %d tx_link %d resp_active %d resp_link %d resp_sent %d resp_off %u recv.active %d links %d/%d in_link %d next_seq %llu staged %d\n",
+						i ? 'b' : 'a', q->active, q->attempt, q->sq_count, q->zc_state, q->zc_expect, q->zc_read_armed, q->zc_held,
+						q->zc_link ? (int)q->zc_link->idx : -1, q->tx_link ? (int)q->tx_link->idx : -1,
+						q->response_active, q->resp_link ? (int)q->resp_link->idx : -1, q->response_sent, q->response_offset,
+						q->receive.active, x->links[0]->lstate, x->links[1]->lstate, q->in_link ? (int)q->in_link->idx : -1,
+						(unsigned long long)q->next_sequence, q->zc_read_staged);
+				}
+				assert(0);
+			}
+			for (i = 0; i < SN_MESSAGE; i++) assert(a->mr[0].data[i] == 0xa1);
+			for (i = 0; i < SN_MESSAGE; i++) assert(a->mr[1].data[i] == 0xb2);
+			assert(!a->qp->zc_held);
+			release(a); release(b);
+			runs++;
+		}
+	}
+	printf("ok 62 - a descriptor held behind our zero-copy READ when a cable dies, the hosts' slot orders equal or not (%u runs): both complete over the other cable, byte-exact\n", runs);
+}
+/* The hosts hold their cables in different slots, so a's READ goes on cable 0
+ * and b's crossing WRITE, held behind it, on cable 1. b's READ response lands
+ * late, b probes for the READ_ACK on cable 0, and only then is the WRITE
+ * re-driven: its landing and ZC_READY belong on cable 1, where b bursts. */
+static void test_held_descriptor_after_probe(void)
+{
+	struct sn_device *b, *a = pair2(&b);
+	struct sn_link *t = b->links[0];
+	unsigned int i;
+	u64 probes;
+
+	b->links[0] = b->links[1]; b->links[1] = t;	/* b prefers cable 1 */
+	a->zc_defer = b->zc_defer = 64 * 1024;
+	memset(b->mr[1].data, 0xa1, SN_MESSAGE);
+	memset(b->mr[0].data, 0xb2, SN_MESSAGE);
+	post(a, SN_READ, SN_MESSAGE);
+	sn_engine_progress(a);
+	post(b, SN_WRITE, SN_MESSAGE);
+	sn_engine_progress(b);
+	deliver(b, a, NULL);
+	assert(a->qp->zc_held && a->qp->zc_held_link == by_cable(a, 1));
+	deliver(a, b, NULL);
+	probes = b->zc_read_probe;
+	/* b's response flows until it is all queued; its last frames then stay
+	 * in flight until b has probed for the READ_ACK. */
+	for (i = 0; i < 400 && b->zc_read_probe == probes; i++) {
+		step(a, b, NULL, NULL);
+		flush_inflight(a);
+		if (!b->qp->response_sent) flush_inflight(b);
+	}
+	assert(b->zc_read_probe > probes && a->qp->in_link == by_cable(a, 0) && a->qp->zc_held);
+	for (i = 0; i < 3000 && (a->sends < 1 || b->sends < 1) && !a->errors && !b->errors; i++) {
+		step(a, b, NULL, NULL); flush_inflight(a); flush_inflight(b);
+	}
+	assert(a->sends == 1 && b->sends == 1 && !a->errors && !b->errors);
+	for (i = 0; i < SN_MESSAGE; i++) assert(a->mr[0].data[i] == 0xa1);
+	for (i = 0; i < SN_MESSAGE; i++) assert(a->mr[1].data[i] == 0xb2);
+	release(a); release(b);
+	puts("ok 63 - with the hosts' slot orders differing, a READ_PROBE between the hold and the re-drive does not move the held descriptor's landing off its cable");
+}
+/* A link that fails inside a pass (a send finds its ring dead) no longer counts
+ * as up: the other link's silence, checked later in the same pass, must not
+ * quarantine it on the strength of the link that just failed. */
+static void test_fault_within_pass(void)
+{
+	struct sn_device *b, *a = pair2(&b);
+	unsigned int i;
+
+	/* a hears nothing on link 1 for just under the silence bound. */
+	for (i = 0; i < 995; i++) {
+		now += 1000000;
+		sn_engine_progress(a); sn_engine_progress(b);
+		*b->links[1]->count = 0;
+		deliver(a, b, NULL); deliver(b, a, NULL);
+	}
+	assert(a->links[1]->lstate != SN_LS_QUARANTINED);
+	now += 10000000;			/* link 1 is now silent past the bound */
+	a->links[0]->hello_due = true;		/* link 0 sends first this pass ... */
+	a->links[0]->fault_on_send = true;	/* ... and that send finds it dead */
+	sn_engine_progress(a);
+	assert(a->links[0]->faulted && a->links[1]->lstate != SN_LS_QUARANTINED && !a->link_silences);
+	now += 1000000;
+	sn_engine_progress(a);
+	assert(a->links[0]->lstate == SN_LS_QUARANTINED && a->link_faults == 1);
+	assert(a->links[1]->lstate != SN_LS_QUARANTINED && !a->errors && a->qp->attr.qp_state == IB_QPS_RTS);
+	release(a); release(b);
+	puts("ok 64 - a link that fails within a pass no longer counts as the other up link for silence or TX stall");
 }
 int main(void)
 {
-	puts("1..60");
+	puts("1..64");
 	test_send(); test_write_read(); test_failures(); test_gating_window();
 	test_control_overflow(); test_handshake();
 	test_zc(); test_zc_rnr(); test_zc_retry_ready(); test_zc_retry_burst();
@@ -2716,7 +2934,8 @@ int main(void)
 	test_v4_attempts();
 	test_link_waits_for_association(); test_link_association(); test_link_accepts_before_echo(); test_link_quarantine_causes();
 	test_failover_every_point(); test_failover_both_links(); test_link_silence();
-	test_link_tx_stall();
+	test_link_tx_stall(); test_link_detach(); test_failover_held_descriptor();
+	test_held_descriptor_after_probe(); test_fault_within_pass();
 	assert(!warnings);
 	return 0;
 }

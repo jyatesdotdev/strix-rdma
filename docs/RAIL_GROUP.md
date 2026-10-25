@@ -100,9 +100,11 @@ link (sn_link, one per XDomain service):
 ## The device and its parent
 
 The ib_device's sysfs parent is a `faux` device, so links come and go without
-the device moving. Children (the ib device, `uverbs_dev->dev.parent`, the
-compat cdev's parent) pin the parent kobject. The faux device is destroyed
-right after `ib_unregister_device`. The provider
+the device moving. The children (the ib device, `uverbs_dev->dev.parent`,
+the compat cdev's parent) hold it only until `device_del()` in
+`ib_unregister_device`, so the faux device is destroyed right after that and
+`ib.dev.parent` is cleared: nothing prints through the ib_device afterwards
+(`ibdev_*` reads the parent). The provider
 (`providers/strix_nhi/identity.h`) accepts either parent: the thunderbolt
 `strix_nhi` driver, or `faux_driver` with a device name prefixed
 `strix_nhi-`. Only kernel code can create such a device. The device lives
@@ -161,8 +163,10 @@ QUARANTINED; fail over its in-flight work (below); arm its `SN_LINK_DOWN` on
 every other up link. Paths, HopIDs and slots stay until service removal.
 
 **`SN_LINK_DOWN`** names the dead pairing by both nonces. It lives in a
-per-link must-send slot, not the coalescing control queue, and is resent every
-100 ms until the peer answers with the same pair flagged ACK. A receiver
+must-send slot of the device (`SN_DOWN_SLOTS`), not the coalescing control
+queue, so it outlives a link whose service is removed, and is resent every
+100 ms until the peer answers with the same pair flagged ACK. (v4 as reviewed
+put the slot in the link, which a detach frees.) A receiver
 whose current pairing matches quarantines that link; it acknowledges any
 notice naming a pairing it has quarantined.
 
@@ -261,6 +265,9 @@ while holding `sn_groups_lock` or `d->lock`.
   pending hint.
 - **Probe**: allocate the link (kref), HopIDs, publish properties, add to the
   pending list, queue the rendezvous work. Drvdata is the link.
+- **Attach** publishes the link with a release store under `d->lock`, without
+  parking: the poller sees either nothing or a complete link whose rings have
+  not started. Only unpublishing needs the poller parked.
 - **Rendezvous** (private ordered workqueue): for each pending, non-REMOVING
   link, take `get_device(&svc->dev)` and set `rendezvous_busy` under
   `sn_groups_lock`. Retry publishing; read the peer token and rxhops. Find the

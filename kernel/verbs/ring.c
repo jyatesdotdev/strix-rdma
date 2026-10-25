@@ -397,6 +397,25 @@ void sn_link_stop(struct sn_link *l)
 	l->zdata = false;
 	sn_device_ready_update(d);
 }
+/* Harvest completed control TX slots, stamping the link's TX clocks once if
+ * any completed. True at a canceled slot, which stays unharvested. */
+static bool sn_link_tx_reap(struct sn_link *l)
+{
+	bool reaped = false, canceled = false;
+
+	while (l->tx_head != l->tx_tail &&
+	       sn_slot_done(l, &l->tx[l->tx_tail % SN_RING_SIZE])) {
+		if (l->tx[l->tx_tail % SN_RING_SIZE].canceled) {
+			canceled = true;
+			break;
+		}
+		l->tx_tail++;
+		reaped = true;
+	}
+	if (reaped)
+		l->tx_moved_ns = l->tx_done_ns = ktime_get_ns();
+	return canceled;
+}
 int sn_link_send(struct sn_link *l, struct sn_header *h, const void *payload, bool control)
 {
 	struct sn_device *d;
@@ -426,13 +445,8 @@ int sn_link_send(struct sn_link *l, struct sn_header *h, const void *payload, bo
 	if (!link && (hs ? !sn_local_ready(&d->ready) : !sn_ready(&d->ready)))
 		return -ENOLINK;
 	if (!control) limit -= SN_CONTROL_RESERVE;
-	while (l->tx_head != l->tx_tail &&
-	       sn_slot_done(l, &l->tx[l->tx_tail % SN_RING_SIZE])) {
-		if (l->tx[l->tx_tail % SN_RING_SIZE].canceled)
-			return sn_link_error(l, -EIO);
-		l->tx_tail++;
-		l->tx_moved_ns = ktime_get_ns();
-	}
+	if (sn_link_tx_reap(l))
+		return sn_link_error(l, -EIO);
 	if (l->tx_head - l->tx_tail >= limit)
 		return -EAGAIN;
 	s = &l->tx[l->tx_head % SN_RING_SIZE];
@@ -464,12 +478,7 @@ int sn_link_send(struct sn_link *l, struct sn_header *h, const void *payload, bo
 unsigned int sn_link_tx_queued(struct sn_link *l)
 {
 	lockdep_assert_held(&l->device->lock);
-	while (l->tx_head != l->tx_tail &&
-	       sn_slot_done(l, &l->tx[l->tx_tail % SN_RING_SIZE]) &&
-	       !l->tx[l->tx_tail % SN_RING_SIZE].canceled) {
-		l->tx_tail++;
-		l->tx_moved_ns = ktime_get_ns();
-	}
+	sn_link_tx_reap(l);
 	return l->tx_head - l->tx_tail;
 }
 /* One link's control RX: hand every completed frame to the engine and repost

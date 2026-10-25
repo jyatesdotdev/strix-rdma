@@ -35,13 +35,13 @@ awk '
  END { if (!passed) exit 1 }
 ' "$main"
 awk '
- /^static int sn_probe\(/ { f=1 }
- f && /ib_device_set_netdev\(&d->ib, netdev, 1\)/ { set=1 }
+ /^static int sn_probe_single\(/ { f=1 }
+ f && /ib_device_set_netdev\(&d->ib, l->netdev, 1\)/ { set=1 }
  f && /register_netdevice_notifier\(/ { if (!set) exit 1; passed=1; exit }
  END { if (!passed) exit 1 }
 ' "$main"
 awk '
- /^static void sn_remove\(/ { f=1 }
+ /^static void sn_remove_single\(/ { f=1 }
  f && /kthread_stop\(d->thread\)/ { stopped=1 }
  f && /sn_rings_stop\(l\)/ { if (!stopped) exit 1 }
  f && /ib_unregister_device\(/ { if (!stopped) exit 1 }
@@ -60,7 +60,35 @@ awk '
  f && /^}/ { if (rings) passed=1; exit }
  END { if (!passed) exit 1 }
 ' "$main"
-printf 'ok - reboot quiesces the poller and the rings first, with a bounded wait (source contract)\n'
+# Grouped, the first member to shut down does the same for the whole group.
+awk '
+ /^static void sn_shutdown_grouped\(/ { f=1 }
+ f && /kthread_stop\(d->thread\)/ { stopped=1 }
+ f && /sn_rings_stop\(x\)/ { if (!stopped) exit 1; rings=1 }
+ f && /--tries/ { if (!rings) exit 1; bounded=1 }
+ f && /^}/ { if (bounded) passed=1; exit }
+ END { if (!passed) exit 1 }
+' "$main"
+printf 'ok - reboot quiesces the poller and the rings first, with a bounded wait, grouped too (source contract)\n'
+# Grouped remove: the link is unpublished only with the poller parked, and its
+# paths are released after, never under a held lock across the wait.
+awk '
+ /^static void sn_remove_grouped\(/ { f=1 }
+ f && /sn_poller_park\(d\)/ { parked=1 }
+ f && /sn_link_detach\(d, l\)/ { if (!parked) exit 1; detached=1 }
+ f && /sn_poller_unpark\(d\)/ { if (!detached) exit 1; unparked=1 }
+ f && /sn_rings_stop\(l\)/ { if (!unparked) exit 1 }
+ f && /msleep\(1\)/ { if (!unparked) exit 1; passed=1 }
+ f && /^}/ { exit }
+ END { if (!passed) exit 1 }
+' "$main"
+awk '
+ /^static void sn_remove_grouped\(/ { f=1 }
+ f && /mutex_unlock\(&d->lock\);/ { unlocked=1 }
+ f && /msleep\(1\)/ { if (!unlocked) exit 1; passed=1; exit }
+ END { if (!passed) exit 1 }
+' "$main"
+printf 'ok - grouped remove unpublishes the link with the poller parked, then releases paths unlocked (source contract)\n'
 # sn_rings_stop() is retried on EAGAIN (hot unplug makes that routine), so it
 # must stop each ring pair only while that pair runs: tb_ring_stop() WARNs on
 # a ring already stopped (seen on hardware, 2026-10-12 hot-unplug test).

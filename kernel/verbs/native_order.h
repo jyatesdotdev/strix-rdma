@@ -113,4 +113,6 @@ static inline int sn_rnr_retry_take(unsigned int *used, unsigned int limit)
 /* Control TX frames queued this long with none completing: the peer takes
  * nothing on that link. Same exemptions as silence. */
 #define SN_LINK_TX_STALL_NS	100000000ULL
+/* Quarantined pairings still being announced (SN_LINK_DOWN), per device. */
+#define SN_DOWN_SLOTS		4U
 #endif

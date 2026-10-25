@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/etherdevice.h>
 #include <linux/delay.h>
+#include <linux/kthread.h>
 #include <linux/random.h>
 #include <linux/pci.h>
 #include <linux/sched.h>
@@ -178,8 +179,39 @@ MODULE_PARM_DESC(ack_drop,
 MODULE_PARM_DESC(zc_read_fault,
 	"Diagnostic: force every Nth zero-copy READ to time out near its tail (default 0 = off)");
 
+/* Rail groups (docs/RAIL_GROUP.md): both cables to one peer host form one
+ * device, which survives losing either. Must match on both hosts: a grouped
+ * host waits for its peer's instance token, which only a grouped peer
+ * publishes. Read-only: devices are formed at probe. */
+static bool rail_group;
+module_param(rail_group, bool, 0444);
+MODULE_PARM_DESC(rail_group,
+	"Join the cables to one peer host into one device that survives losing either (default off; set on both hosts)");
+/* Diagnostic: writing N marks link slot N-1 of the next grouped device to pass
+ * as failed, as if its ring had (quarantined; the QP carries on over the
+ * other). Consumed once; 0 (the default) never faults. */
+static int sn_link_fault_slot;
+module_param_named(link_fault, sn_link_fault_slot, int, 0644);
+MODULE_PARM_DESC(link_fault,
+	"Diagnostic: fail link slot N-1 of a grouped device once (default 0 = off)");
+
 /* v4: this module instance, nonzero, drawn at load (docs/RAIL_GROUP.md). */
 static u64 sn_token_hi, sn_token_lo;
+/* Rail groups. Lock order: a group's lifecycle mutex, sn_groups_lock, then
+ * d->lock. Nobody waits for the poller, a path release or the core while
+ * holding sn_groups_lock or d->lock. The rendezvous work, on its own ordered
+ * workqueue, is the only creator of groups and the only attacher of links. */
+static DEFINE_MUTEX(sn_groups_lock);
+static LIST_HEAD(sn_groups);		/* LIVE groups */
+static LIST_HEAD(sn_pending);		/* probed links not in a group yet */
+static DECLARE_WAIT_QUEUE_HEAD(sn_rendezvous_wait);
+static struct workqueue_struct *sn_wq;
+static void sn_rendezvous_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(sn_rendezvous, sn_rendezvous_fn);
+static bool sn_unloading;
+static unsigned int sn_group_serial;
+#define SN_RENDEZVOUS_RETRY_MS	50
+#define SN_TOKEN_WARN_MS	5000
 static const uuid_t sn_uuid = UUID_INIT(0x9dfdfb88, 0xeaa4, 0x4d26,
 				      0x98, 0x92, 0x59, 0xf2, 0x08, 0x45, 0x51, 0x01);
 static struct tb_property_dir *sn_directory;
@@ -220,6 +252,18 @@ int sn_publish(struct sn_link *l)
 		ret = tb_property_add_immediate(dir, "rxhop2", l->in_hop2);
 		if (ret) { tb_property_free_dir(dir); return ret; }
 	}
+	/* Grouped: this module instance's token, so the peer can tell which of
+	 * its links reach the same host. */
+	if (rail_group) {
+		static const char *const keys[] = { "inst0", "inst1", "inst2", "inst3" };
+		const u32 words[] = { upper_32_bits(sn_token_hi), lower_32_bits(sn_token_hi),
+				      upper_32_bits(sn_token_lo), lower_32_bits(sn_token_lo) };
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(keys) && !ret; i++)
+			ret = tb_property_add_immediate(dir, keys[i], words[i]);
+		if (ret) { tb_property_free_dir(dir); return ret; }
+	}
 	mutex_lock(&svc->lock);
 	old = svc->local_properties;
 	svc->local_properties = dir;
@@ -240,6 +284,36 @@ static int sn_remote_rxhop(struct sn_link *l, const char *key, u64 *hop)
 	}
 	mutex_unlock(&svc->lock);
 	return ret;
+}
+/* The peer instance's token, all four words read under one svc->lock hold:
+ * the core replaces remote_properties wholesale under it. */
+static int sn_remote_token(struct sn_link *l, u64 *hi, u64 *lo)
+{
+	static const char *const keys[] = { "inst0", "inst1", "inst2", "inst3" };
+	struct tb_service *svc = l->service;
+	u32 words[4];
+	unsigned int i;
+	int ret = -EAGAIN;
+
+	mutex_lock(&svc->lock);
+	if (svc->remote_properties && uuid_equal(svc->remote_properties->uuid, &sn_uuid)) {
+		for (i = 0; i < ARRAY_SIZE(keys); i++) {
+			struct tb_property *p = tb_property_find(svc->remote_properties,
+								 keys[i], TB_PROPERTY_TYPE_VALUE);
+
+			if (!p)
+				break;
+			words[i] = p->value.immediate;
+		}
+		if (i == ARRAY_SIZE(keys))
+			ret = 0;
+	}
+	mutex_unlock(&svc->lock);
+	if (ret)
+		return ret;
+	*hi = (u64)words[0] << 32 | words[1];
+	*lo = (u64)words[2] << 32 | words[3];
+	return 0;
 }
 static int sn_refresh(struct sn_link *l)
 {
@@ -343,6 +417,14 @@ static bool sn_pass(struct sn_device *d)
 		d->last_pass_ns = now;
 	}
 	was_active = sn_ready(&d->ready);
+	if (d->grouped && READ_ONCE(sn_link_fault_slot)) {
+		int slot = xchg(&sn_link_fault_slot, 0);
+
+		if (slot >= 1 && slot <= SN_MAX_LINKS && d->links[slot - 1]) {
+			d->links[slot - 1]->faulted = true;
+			ibdev_info(&d->ib, "link_fault: link %d marked failed\n", slot - 1);
+		}
+	}
 	for (i = 0; i < SN_MAX_LINKS; i++)
 		if (d->links[i])
 			sn_link_maintain(d, d->links[i]);
@@ -427,8 +509,16 @@ static int sn_thread(void *arg)
 	bool maintenance = true;
 
 	while (!kthread_should_stop()) {
-		bool kick = READ_ONCE(d->poll_kick);
-		bool pending = kick || sn_ring_pending(d) || sn_control_pending(d);
+		bool kick, pending;
+
+		/* A grouped link is unpublished only while the poller is parked
+		 * here, outside d->lock and every lock-free link read. */
+		if (kthread_should_park()) {
+			kthread_parkme();
+			continue;
+		}
+		kick = READ_ONCE(d->poll_kick);
+		pending = kick || sn_ring_pending(d) || sn_control_pending(d);
 
 		if (pending || maintenance) {
 			/* Consume the latch only when this pass acts on it. Clearing it
@@ -493,7 +583,7 @@ static int sn_thread(void *arg)
 		 * device exists (it did with wait_event_timeout). */
 		wait_event_idle_timeout(d->poll_wait,
 			READ_ONCE(d->poll_kick) || sn_ring_pending(d) ||
-			sn_control_pending(d) ||
+			sn_control_pending(d) || kthread_should_park() ||
 			READ_ONCE(d->dead) || kthread_should_stop(),
 			msecs_to_jiffies(1));
 		/* Attribute the wake: the latch is only set by sn_schedule, so a
@@ -563,68 +653,116 @@ static int sn_net_event(struct notifier_block *nb, unsigned long event, void *pt
 	sn_schedule(d);
 	return NOTIFY_DONE;
 }
-static int sn_probe(struct tb_service *svc, const struct tb_service_id *id)
+/* Allocate a device and set what both modes share. */
+static struct sn_device *sn_device_alloc(void)
 {
-	struct sn_device *d;
-	struct sn_link *l;
+	struct sn_device *d = ib_alloc_device(sn_device, ib);
+
+	if (!d)
+		return NULL;
+	d->token_hi = sn_token_hi; d->token_lo = sn_token_lo;
+	d->caps = SN_CAPS_V1;
+	mutex_init(&d->lock); mutex_init(&d->lifecycle);
+	init_waitqueue_head(&d->poll_wait);
+	INIT_LIST_HEAD(&d->mrs); INIT_LIST_HEAD(&d->group_entry);
+	kref_init(&d->kref);
+	do { d->ready.local_epoch = get_random_u64(); } while (!d->ready.local_epoch);
+	d->ib.node_type = RDMA_NODE_IB_CA;
+	d->ib.phys_port_cnt = 1; d->ib.num_comp_vectors = 1;
+	strscpy(d->ib.node_desc, "Strix native NHI software verbs (experimental)", sizeof(d->ib.node_desc));
+	/* Keep the core's default write commands (PD, MR, QP, query, ...). */
+	d->ib.uverbs_cmd_mask |= BIT_ULL(IB_USER_VERBS_CMD_POST_SEND) |
+		BIT_ULL(IB_USER_VERBS_CMD_POST_RECV) | BIT_ULL(IB_USER_VERBS_CMD_POLL_CQ) |
+		BIT_ULL(IB_USER_VERBS_CMD_REQ_NOTIFY_CQ);
+	ib_set_device_ops(&d->ib, &sn_verbs_ops);
+	return d;
+}
+/* A link for a newly bound service: its incarnation nonce and HopIDs. */
+static struct sn_link *sn_link_alloc(struct tb_service *svc)
+{
 	struct tb_xdomain *xd = tb_service_parent(svc);
-	struct net_device *netdev;
+	struct sn_link *l = kzalloc(sizeof(*l), GFP_KERNEL);
 	int ret;
 
-	if (!sn_supported_nhi(to_pci_dev(xd->tb->nhi->dev)->vendor,
-	    to_pci_dev(xd->tb->nhi->dev)->device))
-		return -EOPNOTSUPP;
-	netdev = sn_find_netdev(svc);
-	/* TB-IP is optional: absent it the wire handshake alone proves link and
-	 * peer liveness, and the zero-copy data plane gets its ring HopID. */
-	l = kzalloc(sizeof(*l), GFP_KERNEL);
-	if (!l) { dev_put(netdev); return -ENOMEM; }
-	d = ib_alloc_device(sn_device, ib);
-	if (!d) { dev_put(netdev); kfree(l); return -ENOMEM; }
-	l->device = d; d->links[0] = l;
-	d->token_hi = sn_token_hi; d->token_lo = sn_token_lo;
+	if (!l)
+		return ERR_PTR(-ENOMEM);
 	/* This link incarnation: lives as long as the service stays bound. */
 	do { l->nonce = get_random_u64(); } while (!l->nonce);
-	l->service = svc; l->netdev = netdev;
+	l->service = svc;
 	l->in_hop = l->out_hop = -1;
 	l->in_hop2 = l->out_hop2 = -1;
-	d->caps = SN_CAPS_V1;
-	mutex_init(&d->lock); spin_lock_init(&l->ring_lock);
-	init_waitqueue_head(&d->poll_wait);
-	INIT_LIST_HEAD(&d->mrs);
-	do { d->ready.local_epoch = get_random_u64(); } while (!d->ready.local_epoch);
-	sn_gid_from_uuid(&d->gid, xd->local_uuid);
-	sn_gid_from_uuid(&d->peer_gid, xd->remote_uuid);
+	spin_lock_init(&l->ring_lock);
+	INIT_LIST_HEAD(&l->pending_entry);
 	/* Leave the low HopIDs to thunderbolt-net's login (it requires 8 and may
 	 * take more). TB-IP re-login fails while we hold its HopID, and our rings
 	 * gate on its carrier. */
 	ret = tb_xdomain_alloc_in_hopid(xd, 10);
-	if (ret < 0) goto free;
+	if (ret < 0) {
+		kfree(l);
+		return ERR_PTR(ret);
+	}
 	l->in_hop = ret;
 	/* A second HopID for the zero-copy data plane; absence is not fatal
 	 * (staged-only when thunderbolt-net holds the low HopIDs). */
 	ret = tb_xdomain_alloc_in_hopid(xd, l->in_hop + 1);
 	if (ret >= 0)
 		l->in_hop2 = ret;
-	d->ib.node_type = RDMA_NODE_IB_CA;
-	d->ib.phys_port_cnt = 1; d->ib.num_comp_vectors = 1;
+	return l;
+}
+static void sn_link_put_hops(struct sn_link *l)
+{
+	struct tb_xdomain *xd = tb_service_parent(l->service);
+
+	if (l->out_hop >= 0) tb_xdomain_release_out_hopid(xd, l->out_hop);
+	if (l->out_hop2 >= 0) tb_xdomain_release_out_hopid(xd, l->out_hop2);
+	tb_xdomain_release_in_hopid(xd, l->in_hop);
+	if (l->in_hop2 >= 0) tb_xdomain_release_in_hopid(xd, l->in_hop2);
+}
+/* The last of a link whose paths are released (sn_rings_stop): withdraw its
+ * properties, release its HopIDs and rings, free it. */
+static void sn_link_free(struct sn_link *l)
+{
+	struct tb_service *svc = l->service;
+	struct tb_property_dir *old;
+
+	/* Ring callbacks, the notifier and uverbs commands that raced with the
+	 * stop may still call sn_schedule; that only wakes an empty waitqueue
+	 * now, so the poller cannot outlive d. */
+	mutex_lock(&svc->lock);
+	old = svc->local_properties; svc->local_properties = NULL;
+	mutex_unlock(&svc->lock);
+	tb_property_free_dir(old);
+	while (tb_service_try_native_properties_changed(svc) == -EAGAIN)
+		msleep(1);
+	sn_link_put_hops(l);
+	if (l->data_tx_ring) tb_ring_free(l->data_tx_ring);
+	if (l->data_rx_ring) tb_ring_free(l->data_rx_ring);
+	dev_put(l->netdev); /* NULL after NETDEV_UNREGISTER released it */
+	kfree(l);
+}
+/* One cable, one device, as before rail groups: the service is the parent. */
+static int sn_probe_single(struct tb_service *svc, struct sn_link *l)
+{
+	struct tb_xdomain *xd = tb_service_parent(svc);
+	struct sn_device *d = sn_device_alloc();
+	int ret;
+
+	if (!d)
+		return -ENOMEM;
+	l->device = d; d->links[0] = l;
+	sn_gid_from_uuid(&d->gid, xd->local_uuid);
+	sn_gid_from_uuid(&d->peer_gid, xd->remote_uuid);
 	memcpy(&d->ib.node_guid, d->gid.raw + 8, 8);
-	strscpy(d->ib.node_desc, "Strix native NHI software verbs (experimental)", sizeof(d->ib.node_desc));
 	d->ib.dev.parent = &svc->dev;
-	/* Keep the core's default write commands (PD, MR, QP, query, ...). */
-	d->ib.uverbs_cmd_mask |= BIT_ULL(IB_USER_VERBS_CMD_POST_SEND) |
-		BIT_ULL(IB_USER_VERBS_CMD_POST_RECV) | BIT_ULL(IB_USER_VERBS_CMD_POLL_CQ) |
-		BIT_ULL(IB_USER_VERBS_CMD_REQ_NOTIFY_CQ);
-	ib_set_device_ops(&d->ib, &sn_verbs_ops);
-	if (netdev) {
-		ret = ib_device_set_netdev(&d->ib, netdev, 1);
-		if (ret) goto hop;
+	if (l->netdev) {
+		ret = ib_device_set_netdev(&d->ib, l->netdev, 1);
+		if (ret) goto free;
 		/* After set_netdev: an unregistration that already raced past the
 		 * lookup is rebroadcast by netdev_wait_allrefs_any while references
 		 * remain. */
 		l->net_notifier.notifier_call = sn_net_event;
 		ret = register_netdevice_notifier(&l->net_notifier);
-		if (ret) goto hop;
+		if (ret) goto free;
 	}
 	ret = ib_register_device(&d->ib, "strix_nhi%d", NULL);
 	if (ret) goto notifier;
@@ -643,22 +781,14 @@ static int sn_probe(struct tb_service *svc, const struct tb_service_id *id)
 	}
 	return 0;
 notifier:
-	if (netdev) unregister_netdevice_notifier(&l->net_notifier);
-hop:
-	tb_xdomain_release_in_hopid(xd, l->in_hop);
-	if (l->in_hop2 >= 0) tb_xdomain_release_in_hopid(xd, l->in_hop2);
+	if (l->netdev) unregister_netdevice_notifier(&l->net_notifier);
 free:
-	dev_put(l->netdev);
 	ib_dealloc_device(&d->ib);
-	kfree(l);
 	return ret;
 }
-static void sn_remove(struct tb_service *svc)
+static void sn_remove_single(struct tb_service *svc, struct sn_link *l)
 {
-	struct sn_link *l = tb_service_get_drvdata(svc);
 	struct sn_device *d = l->device;
-	struct tb_xdomain *xd = tb_service_parent(svc);
-	struct tb_property_dir *old;
 	int ret;
 
 	mutex_lock(&d->lock);
@@ -685,24 +815,436 @@ static void sn_remove(struct tb_service *svc)
 		msleep(1);
 	}
 	ib_unregister_device(&d->ib);
-	/* Ring callbacks, the notifier and uverbs commands that raced with the
-	 * stop may still call sn_schedule; that only wakes an empty waitqueue
-	 * now, so the poller cannot outlive d. */
-	mutex_lock(&svc->lock);
-	old = svc->local_properties; svc->local_properties = NULL;
-	mutex_unlock(&svc->lock);
-	tb_property_free_dir(old);
-	while (tb_service_try_native_properties_changed(svc) == -EAGAIN)
-		msleep(1);
-	if (l->out_hop >= 0) tb_xdomain_release_out_hopid(xd, l->out_hop);
-	if (l->out_hop2 >= 0) tb_xdomain_release_out_hopid(xd, l->out_hop2);
-	tb_xdomain_release_in_hopid(xd, l->in_hop);
-	if (l->in_hop2 >= 0) tb_xdomain_release_in_hopid(xd, l->in_hop2);
-	if (l->data_tx_ring) tb_ring_free(l->data_tx_ring);
-	if (l->data_rx_ring) tb_ring_free(l->data_rx_ring);
-	dev_put(l->netdev); /* NULL after NETDEV_UNREGISTER released it */
+	sn_link_free(l);
 	ib_dealloc_device(&d->ib);
-	kfree(l);
+}
+
+/* ---- Rail groups (docs/RAIL_GROUP.md) ---- */
+
+static void sn_gid_from_token(union ib_gid *gid, u64 lo)
+{
+	__be64 v = cpu_to_be64(lo);
+
+	memset(gid, 0, sizeof(*gid));
+	gid->raw[0] = 0xfe; gid->raw[1] = 0x80;
+	memcpy(gid->raw + 8, &v, 8);
+}
+static void sn_group_release(struct kref *kref)
+{
+	ib_dealloc_device(&container_of(kref, struct sn_device, kref)->ib);
+}
+/* Park the poller around unpublishing a link; refcounted, so concurrent
+ * detaches nest. Under the lifecycle mutex, never d->lock: the poller parks
+ * at its loop top, outside d->lock. */
+static void sn_poller_park(struct sn_device *d)
+{
+	lockdep_assert_held(&d->lifecycle);
+	/* Cannot fail today: the poller exits only on kthread_stop, which runs
+	 * under the lifecycle mutex too. A failure would unpublish a link the
+	 * poller still reads. */
+	if (!d->parked++ && d->thread)
+		WARN_ON_ONCE(kthread_park(d->thread));
+}
+static void sn_poller_unpark(struct sn_device *d)
+{
+	lockdep_assert_held(&d->lifecycle);
+	if (!--d->parked && d->thread)
+		kthread_unpark(d->thread);
+}
+/* A device for the peer instance with this token, registered under a faux
+ * parent, poller running, in the LIVE list; no link yet. Returns it with a
+ * reference for the caller; its initial one is the group's own. */
+static struct sn_device *sn_group_create(u64 hi, u64 lo)
+{
+	struct sn_device *d = sn_device_alloc();
+	char name[48];
+	int ret;
+
+	if (!d)
+		return ERR_PTR(-ENOMEM);
+	d->grouped = true;
+	/* Fixed for the group's life: a link whose LINK_HELLO names another
+	 * peer instance is quarantined. */
+	d->peer_token_hi = hi; d->peer_token_lo = lo;
+	/* Today's GIDs collide on this pair; the instance tokens do not. */
+	sn_gid_from_token(&d->gid, sn_token_lo);
+	sn_gid_from_token(&d->peer_gid, lo);
+	memcpy(&d->ib.node_guid, d->gid.raw + 8, 8);
+	mutex_lock(&sn_groups_lock);
+	d->serial = ++sn_group_serial;
+	mutex_unlock(&sn_groups_lock);
+	/* Unique even while a dying group of the same peer still exists. */
+	snprintf(name, sizeof(name), "strix_nhi-%016llx-%u", hi, d->serial);
+	d->faux = faux_device_create(name, NULL, NULL);
+	if (!d->faux) {
+		ret = -ENOMEM;
+		goto free;
+	}
+	d->ib.dev.parent = &d->faux->dev;
+	ret = ib_register_device(&d->ib, "strix_nhi%d", NULL);
+	if (ret)
+		goto faux;
+	d->registered = true;
+	d->thread = kthread_run(sn_thread, d, "strix_nhi/g%u", d->serial);
+	if (IS_ERR(d->thread)) {
+		ret = PTR_ERR(d->thread);
+		d->thread = NULL;
+		goto unregister;
+	}
+	mutex_lock(&sn_groups_lock);
+	if (sn_unloading) {
+		mutex_unlock(&sn_groups_lock);
+		ret = -ENODEV;
+		kthread_stop(d->thread);
+		d->thread = NULL;
+		goto unregister;
+	}
+	list_add_tail(&d->group_entry, &sn_groups);
+	kref_get(&d->kref);
+	mutex_unlock(&sn_groups_lock);
+	return d;
+unregister:
+	d->registered = false;
+	ib_unregister_device(&d->ib);
+	d->ib.dev.parent = NULL;
+faux:
+	faux_device_destroy(d->faux);
+free:
+	ib_dealloc_device(&d->ib);
+	return ERR_PTR(ret);
+}
+/* A group with no link left, or that never got one: out of the LIVE list
+ * (already, when its last detacher marked it DYING), poller stopped,
+ * unregistered, its own reference dropped. Waits, so holds no lock. */
+static void sn_group_kill(struct sn_device *d)
+{
+	mutex_lock(&sn_groups_lock);
+	d->dying = true;
+	list_del_init(&d->group_entry);
+	mutex_unlock(&sn_groups_lock);
+	mutex_lock(&d->lock);
+	d->dead = true; d->ready.peer_ready = 0;
+	if (d->qp) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
+	mutex_unlock(&d->lock);
+	/* The poller never takes the lifecycle mutex; nobody is parked while
+	 * we hold it. */
+	mutex_lock(&d->lifecycle);
+	if (d->thread) {
+		wake_up(&d->poll_wait);
+		kthread_stop(d->thread);
+		d->thread = NULL;
+	}
+	mutex_unlock(&d->lifecycle);
+	ib_unregister_device(&d->ib);
+	/* device_del() in the unregister dropped the ib_device's hold on its
+	 * parent, so the faux device goes now; nothing may print through the
+	 * ib_device (ibdev_*) after this. */
+	d->ib.dev.parent = NULL;
+	faux_device_destroy(d->faux);
+	kref_put(&d->kref, sn_group_release);
+}
+/* Publish a pending link in its group. The poller reads links[] without
+ * d->lock, so the link is complete before the release store makes it
+ * visible; nothing of it runs until the poller starts its rings. */
+static int sn_group_attach(struct sn_device *d, struct sn_link *l)
+{
+	unsigned int i, slot = SN_MAX_LINKS;
+	int ret = 0;
+
+	mutex_lock(&d->lifecycle);
+	mutex_lock(&sn_groups_lock);
+	mutex_lock(&d->lock);
+	for (i = 0; i < SN_MAX_LINKS && slot == SN_MAX_LINKS; i++)
+		if (!d->links[i])
+			slot = i;
+	if (l->removing || d->dying || d->shut_down || d->dead || sn_unloading) {
+		ret = -ENODEV;
+	} else if (slot == SN_MAX_LINKS) {
+		ret = -ENOSPC;
+	} else {
+		l->device = d;
+		smp_store_release(&d->links[slot], l);
+		list_del_init(&l->pending_entry);
+		l->attached = true;
+		d->attached++;
+		d->link_attaches++;
+	}
+	mutex_unlock(&d->lock);
+	mutex_unlock(&sn_groups_lock);
+	mutex_unlock(&d->lifecycle);
+	if (ret)
+		return ret;
+	dev_info(&l->service->dev, "strix_nhi: link %u of %s\n", slot, dev_name(&d->ib.dev));
+	sn_schedule(d);
+	return 0;
+}
+/* One pending link: publish our properties, read the peer's token, find or
+ * create its group, attach. True when it should be looked at again. */
+static bool sn_rendezvous_one(struct sn_link *l)
+{
+	struct sn_device *d, *x;
+	bool created = false;
+	u64 hi, lo;
+	int ret;
+
+	if (!l->pending_since)
+		l->pending_since = jiffies ?: 1;
+	if (!l->static_published) {
+		ret = sn_publish(l);
+		if (!ret)
+			l->static_published = true;
+		else if (ret != -EAGAIN)
+			dev_warn_ratelimited(&l->service->dev,
+				"strix_nhi: publishing properties failed: %d\n", ret);
+	}
+	if (sn_remote_token(l, &hi, &lo)) {
+		if (!l->token_warned &&
+		    time_after(jiffies, l->pending_since + msecs_to_jiffies(SN_TOKEN_WARN_MS))) {
+			l->token_warned = true;
+			dev_warn(&l->service->dev,
+				 "strix_nhi: the peer publishes no instance token; is rail_group set on both hosts?\n");
+		}
+		return true;
+	}
+	if ((!hi && !lo) || (hi == sn_token_hi && lo == sn_token_lo)) {
+		if (!l->token_warned)
+			dev_warn(&l->service->dev, "strix_nhi: invalid peer instance token; link not used\n");
+		l->token_warned = true;
+		return false;
+	}
+	d = NULL;
+	mutex_lock(&sn_groups_lock);
+	list_for_each_entry(x, &sn_groups, group_entry) {
+		if (!x->dying && x->peer_token_hi == hi && x->peer_token_lo == lo) {
+			d = x;
+			kref_get(&d->kref);
+			break;
+		}
+	}
+	mutex_unlock(&sn_groups_lock);
+	if (!d) {
+		d = sn_group_create(hi, lo);
+		if (IS_ERR(d)) {
+			dev_warn_ratelimited(&l->service->dev,
+				"strix_nhi: creating the device failed: %ld\n", PTR_ERR(d));
+			return true;
+		}
+		created = true;
+	}
+	ret = sn_group_attach(d, l);
+	/* A group created for a link that went away meanwhile. */
+	if (ret && created)
+		sn_group_kill(d);
+	kref_put(&d->kref, sn_group_release);
+	/* Attached, or removed meanwhile: done. A full or dying group may
+	 * change; look again. */
+	return ret && !READ_ONCE(l->removing);
+}
+#define SN_RENDEZVOUS_BATCH 8
+static void sn_rendezvous_fn(struct work_struct *work)
+{
+	struct sn_link *batch[SN_RENDEZVOUS_BATCH];
+	struct tb_service *svcs[SN_RENDEZVOUS_BATCH];
+	unsigned int n = 0, i;
+	bool again = false;
+	struct sn_link *l;
+
+	mutex_lock(&sn_groups_lock);
+	list_for_each_entry(l, &sn_pending, pending_entry) {
+		if (l->removing)
+			continue;
+		if (n == ARRAY_SIZE(batch)) {
+			again = true;
+			break;
+		}
+		/* Remove waits for this to clear before it frees the link. */
+		l->rendezvous_busy = true;
+		svcs[n] = l->service;
+		get_device(&svcs[n]->dev);
+		batch[n++] = l;
+	}
+	mutex_unlock(&sn_groups_lock);
+	for (i = 0; i < n; i++)
+		again |= sn_rendezvous_one(batch[i]);
+	mutex_lock(&sn_groups_lock);
+	for (i = 0; i < n; i++)
+		batch[i]->rendezvous_busy = false;
+	if (again && !sn_unloading)
+		queue_delayed_work(sn_wq, &sn_rendezvous, msecs_to_jiffies(SN_RENDEZVOUS_RETRY_MS));
+	mutex_unlock(&sn_groups_lock);
+	wake_up_all(&sn_rendezvous_wait);
+	for (i = 0; i < n; i++)
+		put_device(&svcs[i]->dev);
+}
+/* Grouped probe: the link waits on the pending list for the rendezvous work,
+ * which reads the peer's token and attaches it to that peer's device. */
+static int sn_probe_grouped(struct tb_service *svc, struct sn_link *l)
+{
+	/* Retried by the rendezvous work if the core is busy. */
+	if (!sn_publish(l))
+		l->static_published = true;
+	tb_service_set_drvdata(svc, l);
+	mutex_lock(&sn_groups_lock);
+	list_add_tail(&l->pending_entry, &sn_pending);
+	if (!sn_unloading)
+		mod_delayed_work(sn_wq, &sn_rendezvous, 0);
+	mutex_unlock(&sn_groups_lock);
+	return 0;
+}
+/* Grouped remove: a pending link is simply freed. An attached one is
+ * quarantined and unpublished with the poller parked (its SN_LINK_DOWN stays
+ * with the device), its paths released with the poller running again, and
+ * the last link out takes the device with it. */
+static void sn_remove_grouped(struct tb_service *svc, struct sn_link *l)
+{
+	struct sn_device *d = NULL;
+	bool last = false;
+	int ret;
+
+	mutex_lock(&sn_groups_lock);
+	l->removing = true;
+	mutex_unlock(&sn_groups_lock);
+	wait_event(sn_rendezvous_wait, !READ_ONCE(l->rendezvous_busy));
+	mutex_lock(&sn_groups_lock);
+	if (l->attached) {
+		d = l->device;
+		kref_get(&d->kref);
+	} else {
+		list_del_init(&l->pending_entry);
+	}
+	mutex_unlock(&sn_groups_lock);
+	if (d) {
+		mutex_lock(&d->lifecycle);
+		sn_poller_park(d);
+		mutex_lock(&d->lock);
+		sn_link_detach(d, l);
+		d->link_detaches++;
+		mutex_unlock(&d->lock);
+		sn_poller_unpark(d);
+		mutex_unlock(&d->lifecycle);
+		/* As sn_remove_single(), but the poller runs again: the lock is
+		 * taken per attempt and never held across the wait. */
+		for (;;) {
+			mutex_lock(&d->lock);
+			ret = sn_rings_stop(l);
+			mutex_unlock(&d->lock);
+			if (!ret)
+				break;
+			WARN_ON_ONCE(ret != -EAGAIN);
+			msleep(1);
+		}
+		dev_info(&svc->dev, "strix_nhi: left %s\n", dev_name(&d->ib.dev));
+	}
+	sn_link_free(l);
+	if (!d)
+		return;
+	mutex_lock(&sn_groups_lock);
+	if (!--d->attached) {
+		/* In the same hold as the count: nothing attaches to it now. */
+		d->dying = true;
+		list_del_init(&d->group_entry);
+		last = true;
+	}
+	mutex_unlock(&sn_groups_lock);
+	if (last)
+		sn_group_kill(d);
+	kref_put(&d->kref, sn_group_release);
+}
+/* Grouped shutdown: the first member to shut down stops the group's poller
+ * and every link's rings, as sn_shutdown() does for one. */
+static void sn_shutdown_grouped(struct tb_service *svc, struct sn_link *l)
+{
+	struct sn_device *d = NULL;
+	unsigned int i;
+
+	/* A pending link must not be attached (and its rings started) after
+	 * its shutdown hook: fence the rendezvous as remove does. */
+	mutex_lock(&sn_groups_lock);
+	l->removing = true;
+	mutex_unlock(&sn_groups_lock);
+	wait_event(sn_rendezvous_wait, !READ_ONCE(l->rendezvous_busy));
+	mutex_lock(&sn_groups_lock);
+	if (l->attached) {
+		d = l->device;
+		kref_get(&d->kref);
+	}
+	mutex_unlock(&sn_groups_lock);
+	if (!d)
+		return;
+	mutex_lock(&d->lifecycle);
+	if (!d->shut_down) {
+		d->shut_down = true;
+		mutex_lock(&d->lock);
+		d->dead = true; d->ready.peer_ready = 0;
+		if (d->qp) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
+		mutex_unlock(&d->lock);
+		if (d->thread) {
+			wake_up(&d->poll_wait);
+			kthread_stop(d->thread);
+			d->thread = NULL;
+		}
+		/* Links detach only under the lifecycle mutex, which we hold. */
+		for (i = 0; i < SN_MAX_LINKS; i++) {
+			struct sn_link *x = d->links[i];
+			int ret, tries = 1000;
+
+			if (!x)
+				continue;
+			for (;;) {
+				mutex_lock(&d->lock);
+				ret = sn_rings_stop(x);
+				mutex_unlock(&d->lock);
+				if (ret != -EAGAIN || !--tries)
+					break;
+				msleep(1);
+			}
+			dev_info(&x->service->dev, "shutdown: poller and rings stopped, path release %d\n", ret);
+		}
+	}
+	mutex_unlock(&d->lifecycle);
+	kref_put(&d->kref, sn_group_release);
+}
+static int sn_probe(struct tb_service *svc, const struct tb_service_id *id)
+{
+	struct tb_xdomain *xd = tb_service_parent(svc);
+	struct net_device *netdev;
+	struct sn_link *l;
+	int ret;
+
+	if (!sn_supported_nhi(to_pci_dev(xd->tb->nhi->dev)->vendor,
+	    to_pci_dev(xd->tb->nhi->dev)->device))
+		return -EOPNOTSUPP;
+	netdev = sn_find_netdev(svc);
+	/* TB-IP is optional: absent it the wire handshake alone proves link and
+	 * peer liveness, and the zero-copy data plane gets its ring HopID. A
+	 * grouped link has no carrier to gate on (out of scope). */
+	if (netdev && rail_group) {
+		dev_warn(&svc->dev, "strix_nhi: rail_group does not run beside thunderbolt-net\n");
+		dev_put(netdev);
+		return -EBUSY;
+	}
+	l = sn_link_alloc(svc);
+	if (IS_ERR(l)) {
+		dev_put(netdev);
+		return PTR_ERR(l);
+	}
+	l->netdev = netdev;
+	ret = rail_group ? sn_probe_grouped(svc, l) : sn_probe_single(svc, l);
+	if (ret) {
+		sn_link_put_hops(l);
+		dev_put(l->netdev);
+		kfree(l);
+	}
+	return ret;
+}
+static void sn_remove(struct tb_service *svc)
+{
+	struct sn_link *l = tb_service_get_drvdata(svc);
+
+	if (rail_group)
+		sn_remove_grouped(svc, l);
+	else
+		sn_remove_single(svc, l);
 }
 /* An active experimental service cannot yet be safely suspended/resumed.
  * Reject system suspend rather than silently leaving active DMA paths. */
@@ -727,6 +1269,10 @@ static void sn_shutdown(struct tb_service *svc)
 	struct sn_device *d = l->device;
 	int ret, tries = 1000;
 
+	if (rail_group) {
+		sn_shutdown_grouped(svc, l);
+		return;
+	}
 	mutex_lock(&d->lock);
 	d->dead = true; d->ready.peer_ready = 0;
 	if (d->qp) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
@@ -799,8 +1345,22 @@ static int __init sn_init(void)
 	if (ret) goto free;
 	ret = tb_register_property_dir(SN_SERVICE, sn_directory);
 	if (ret) goto free;
+	if (rail_group) {
+		sn_wq = alloc_ordered_workqueue("strix_nhi_rendezvous", 0);
+		if (!sn_wq) { ret = -ENOMEM; goto unregister; }
+	}
 	ret = tb_register_service_driver(&sn_driver);
 	if (!ret) return 0;
+	if (sn_wq) {
+		/* Services probed before the failure may have queued it. */
+		mutex_lock(&sn_groups_lock);
+		sn_unloading = true;
+		mutex_unlock(&sn_groups_lock);
+		cancel_delayed_work_sync(&sn_rendezvous);
+		destroy_workqueue(sn_wq);
+		sn_wq = NULL;
+	}
+unregister:
 	tb_unregister_property_dir(SN_SERVICE, sn_directory);
 free:
 	tb_property_free_dir(sn_directory);
@@ -808,7 +1368,20 @@ free:
 }
 static void __exit sn_exit(void)
 {
+	/* Grouped: block new groups and the rendezvous first, then detach every
+	 * link (the last of each group takes its device), then the queue. */
+	if (sn_wq) {
+		mutex_lock(&sn_groups_lock);
+		sn_unloading = true;
+		mutex_unlock(&sn_groups_lock);
+		cancel_delayed_work_sync(&sn_rendezvous);
+	}
 	tb_unregister_service_driver(&sn_driver);
+	if (sn_wq) {
+		cancel_delayed_work_sync(&sn_rendezvous);
+		destroy_workqueue(sn_wq);
+		WARN_ON(!list_empty(&sn_groups) || !list_empty(&sn_pending));
+	}
 	tb_unregister_property_dir(SN_SERVICE, sn_directory);
 	tb_property_free_dir(sn_directory);
 }

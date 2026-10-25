@@ -550,6 +550,26 @@ static ssize_t native_stats_show(struct device *dev, struct device_attribute *at
 		"data_rx_tail %u\nzdata_posted %u\n",
 		d->zdata, l ? l->data_tx_head : 0, l ? l->data_tx_tail : 0,
 		l ? l->data_rx_head : 0, l ? l->data_rx_tail : 0, l ? l->zdata_posted : 0);
+	/* v4 links: lifetime counters, then one line per link slot. */
+	n += sysfs_emit_at(buf, n,
+		"grouped %d\nlink_quarantines %llu\nlink_silences %llu\nlink_tx_stalls %llu\n"
+		"link_faults %llu\nattempts_superseded %llu\nlink_attaches %llu\nlink_detaches %llu\n",
+		d->grouped, d->link_quarantines, d->link_silences, d->link_tx_stalls,
+		d->link_faults, d->attempts_superseded, d->link_attaches, d->link_detaches);
+	for (i = 0; i < SN_MAX_LINKS; i++) {
+		struct sn_link *x = d->links[i];
+
+		if (!x) {
+			n += sysfs_emit_at(buf, n, "link%u none\n", i);
+			continue;
+		}
+		n += sysfs_emit_at(buf, n, "link%u %s %s zdata=%d faulted=%d nhi=%s\n", i,
+			dev_name(&x->service->dev),
+			x->lstate == SN_LS_QUARANTINED ? "quarantined" :
+			!sn_link_local_ready(x) ? "starting" :
+			!x->peer_nonce ? "associating" : x->peer_echoed ? "up" : "accepting",
+			x->zdata, x->faulted, dev_name(sn_link_nhi(x)));
+	}
 	if (d->qp) {
 		struct sn_qp *q = d->qp;
 

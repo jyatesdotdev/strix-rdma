@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef STRIX_NHI_H
 #define STRIX_NHI_H
+#include <linux/device/faux.h>
 #include <linux/dma-buf.h>
 #include <linux/iosys-map.h>
+#include <linux/kref.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
@@ -201,6 +203,10 @@ struct sn_qp {
 	 * inbound burst at a time is the invariant this preserves. */
 	bool zc_held;
 	struct sn_header zc_held_header;
+	/* The link the held descriptor arrived on: its ZC_READY goes there, and
+	 * if that link dies the descriptor is dropped (the sender restarts the
+	 * operation as a new attempt on a live link). Non-owning. */
+	struct sn_link *zc_held_link;
 	/* Burst-stall detection (SN_BURST_STALL_NS): when this side's outbound
 	 * burst last queued a frame and its inbound burst last landed one, and
 	 * whether the current stall was already recorded. */
@@ -299,18 +305,31 @@ struct sn_link {
 	u64 next_link_hello, last_rx_ns;
 	struct sn_header control[SN_CONTROL_SLOTS];
 	unsigned int control_head, control_count;
-	/* After quarantine: the dead pairing, sent as SN_LINK_DOWN on every
-	 * other up link until the peer acknowledges it. */
-	u64 down_n, down_p, next_down;
-	bool down_pending;
 	/* Grouped only: a link-scoped failure the platform saw (canceled slot,
 	 * failed repost, CRC or overrun, the XDomain going away). The engine
 	 * quarantines the link at the start of its next pass, between steps,
 	 * and sends on it meanwhile report -EAGAIN. */
 	bool faulted;
 	/* When the control TX ring last completed a frame, or last went from
-	 * empty to holding one (SN_LINK_TX_STALL_NS). */
-	u64 tx_moved_ns;
+	 * empty to holding one (SN_LINK_TX_STALL_NS); and when it last
+	 * completed one (proof the peer takes frames on this link). */
+	u64 tx_moved_ns, tx_done_ns;
+	/* Grouped lifecycle (main.c), under sn_groups_lock: on the pending list
+	 * until the rendezvous attaches it to its peer's group; being removed;
+	 * held by the rendezvous work right now; in a group (device set). */
+	struct list_head pending_entry;
+	bool removing, rendezvous_busy, attached;
+	/* The rendezvous work's own: when it first looked at the link, and
+	 * whether the missing peer token was reported. */
+	unsigned long pending_since;
+	bool token_warned;
+};
+/* A quarantined pairing (our nonce, the peer's), announced as SN_LINK_DOWN on
+ * every up link each SN_LINK_HELLO_NS until the peer acknowledges it. Held by
+ * the device, so the notice outlives a link whose service is removed. */
+struct sn_down {
+	u64 n, p, next;
+	bool pending;
 };
 struct sn_device {
 	struct ib_device ib;
@@ -322,10 +341,24 @@ struct sn_device {
 	 * carries on over another. Otherwise the device has one link and a link
 	 * failure is the QP's, as before rail groups. */
 	bool grouped;
+	/* Rail group (main.c): the sysfs parent, which links come and go under;
+	 * the lifecycle mutex (attach, detach, shutdown; before sn_groups_lock
+	 * and d->lock) with the poller park count; links attached (under
+	 * sn_groups_lock) and the group's state; its entry in the LIVE list and
+	 * its reference count, whose release frees the ib_device. */
+	struct faux_device *faux;
+	struct mutex lifecycle;
+	unsigned int parked, attached, serial;
+	bool dying, shut_down;
+	struct list_head group_entry;
+	struct kref kref;
+	u64 link_attaches, link_detaches;
 	/* v4: this module instance's token, and the peer's (learned from its
 	 * first LINK_HELLO; any other later quarantines that link). */
 	u64 token_hi, token_lo, peer_token_hi, peer_token_lo;
 	u64 link_quarantines, link_silences, attempts_superseded, link_faults, link_tx_stalls;
+	struct sn_down downs[SN_DOWN_SLOTS];
+	unsigned int down_evict;
 	/* When the engine last ran: a long gap is no evidence of silence. */
 	u64 last_engine_ns;
 	/* Serializes uverbs objects, worker copies, admission, and property state,
@@ -454,6 +487,9 @@ bool sn_link_local_ready(const struct sn_link *l);
 /* Stop a quarantined link's rings; tb_ring_stop joins their callbacks (ring.c). */
 void sn_link_stop(struct sn_link *l);
 void sn_control_clear(struct sn_device *d);
+/* Quarantine a link whose service is going away and unpublish it; d->lock
+ * held, poller parked (protocol.c). */
+void sn_link_detach(struct sn_device *d, struct sn_link *l);
 /* A CPU pointer to the MR's bytes at address, or NULL when the MR has no
  * kernel mapping that can be read directly (mr.c). */
 const void *sn_mr_cpu(struct sn_mr *m, u64 address);

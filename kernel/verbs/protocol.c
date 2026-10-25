@@ -18,7 +18,9 @@ static bool sn_link_accepts(const struct sn_link *l)
 }
 static bool sn_link_up(const struct sn_link *l)
 {
-	return sn_link_accepts(l) && l->peer_echoed;
+	/* A link marked faulted is quarantined at the next pass; nothing may
+	 * pick it, nor count it as the other link that lets one go. */
+	return sn_link_accepts(l) && l->peer_echoed && !l->faulted;
 }
 /* The first up link in slot order: stable until that link goes down. */
 static struct sn_link *sn_preferred_link(struct sn_device *d)
@@ -94,6 +96,27 @@ static void sn_link_failover(struct sn_device *d, struct sn_link *l)
 	/* A READ response on it waits for the requester's next attempt. */
 	if (q->resp_link == l) q->resp_link = NULL;
 	if (q->in_link == l) q->in_link = NULL;
+	/* A descriptor held behind our own READ, from that link: its sender
+	 * restarts the operation on a live link, where it is taken fresh. */
+	if (q->zc_held && q->zc_held_link == l) {
+		q->zc_held = false;
+		q->zc_held_link = NULL;
+	}
+}
+/* Announce a dead pairing until the peer acknowledges it. A full table
+ * overwrites a pending notice, round robin: the superseding attempt's dead
+ * nonce and silence still reach the peer. */
+static void sn_down_arm_slot(struct sn_device *d, u64 n, u64 p)
+{
+	struct sn_down *s = NULL;
+	unsigned int i;
+
+	for (i = 0; i < SN_DOWN_SLOTS && !s; i++)
+		if (!d->downs[i].pending)
+			s = &d->downs[i];
+	if (!s)
+		s = &d->downs[d->down_evict++ % SN_DOWN_SLOTS];
+	s->n = n; s->p = p; s->next = 0; s->pending = true;
 }
 /* Stop using a link for good (until its service is re-probed). Its rings are
  * stopped first, so nothing more of this incarnation lands anywhere. */
@@ -108,15 +131,32 @@ static void sn_link_quarantine(struct sn_device *d, struct sn_link *l)
 	l->control_count = 0;
 	d->link_quarantines++;
 	/* Tell the peer on every surviving link, until it acknowledges. */
-	l->down_n = l->nonce; l->down_p = l->peer_nonce;
-	l->down_pending = l->peer_nonce != 0;
-	l->next_down = 0;
+	if (l->peer_nonce)
+		sn_down_arm_slot(d, l->nonce, l->peer_nonce);
 	sn_link_failover(d, l);
 	for (i = 0; i < SN_MAX_LINKS; i++)
 		if (sn_link_accepts(d->links[i]))
 			return;
 	/* No link left: the session ends (requirement 4). */
 	sn_session_reset(d);
+}
+void sn_link_detach(struct sn_device *d, struct sn_link *l)
+{
+	struct sn_qp *q = d->qp;
+	unsigned int i;
+
+	sn_link_quarantine(d, l);
+	for (i = 0; i < SN_MAX_LINKS; i++)
+		if (d->links[i] == l)
+			WRITE_ONCE(d->links[i], NULL);
+	/* Quarantine already failed everything over; nothing may name it now. */
+	if (q) {
+		if (q->tx_link == l) q->tx_link = NULL;
+		if (q->in_link == l) q->in_link = NULL;
+		if (q->zc_link == l) q->zc_link = NULL;
+		if (q->resp_link == l) q->resp_link = NULL;
+		if (q->zc_held_link == l) { q->zc_held = false; q->zc_held_link = NULL; }
+	}
 }
 /* SN_LINK_DOWN on a link that accepts: a notice naming one of our pairings
  * (in the sender's terms: its N, its P), or the acknowledgement of ours. */
@@ -130,12 +170,11 @@ static void sn_link_receive_down(struct sn_device *d, struct sn_link *m,
 	    h->sequence != d->peer_token_hi || h->ack_sequence != d->peer_token_lo)
 		return;
 	if (h->status == SN_LINK_ACKED) {
-		for (i = 0; i < SN_MAX_LINKS; i++) {
-			struct sn_link *x = d->links[i];
+		for (i = 0; i < SN_DOWN_SLOTS; i++) {
+			struct sn_down *s = &d->downs[i];
 
-			if (x && x->down_pending && x->down_n == h->src_epoch &&
-			    x->down_p == h->dst_epoch)
-				x->down_pending = false;
+			if (s->pending && s->n == h->src_epoch && s->p == h->dst_epoch)
+				s->pending = false;
 		}
 		return;
 	}
@@ -194,6 +233,22 @@ static bool sn_other_link_up(struct sn_device *d, const struct sn_link *l)
 			return true;
 	return false;
 }
+/* The peer took a control frame on another up link since l's TX last moved:
+ * l's stall is l's own. A stalled peer poller stalls every link at once, and
+ * then no link qualifies. Every up link sends a LINK_HELLO each
+ * SN_LINK_HELLO_NS, so a healthy one always has something to complete. */
+static bool sn_other_link_took(struct sn_device *d, const struct sn_link *l)
+{
+	unsigned int i;
+
+	for (i = 0; i < SN_MAX_LINKS; i++) {
+		struct sn_link *x = d->links[i];
+
+		if (x != l && sn_link_up(x) && x->tx_done_ns > l->tx_moved_ns)
+			return true;
+	}
+	return false;
+}
 /* LINK_HELLO every SN_LINK_HELLO_NS, and at once when the recorded peer
  * nonce changes. Not activity: an idle pair must go quiet. */
 static void sn_link_progress(struct sn_device *d, struct sn_link *l, u64 now)
@@ -218,7 +273,7 @@ static void sn_link_progress(struct sn_device *d, struct sn_link *l, u64 now)
 		}
 		/* sn_link_tx_queued() reaps, which may move the clock. */
 		if (now >= l->tx_moved_ns + SN_LINK_TX_STALL_NS && sn_link_tx_queued(l) &&
-		    now >= l->tx_moved_ns + SN_LINK_TX_STALL_NS) {
+		    now >= l->tx_moved_ns + SN_LINK_TX_STALL_NS && sn_other_link_took(d, l)) {
 			d->link_tx_stalls++;
 			sn_link_quarantine(d, l);
 			return;
@@ -528,7 +583,7 @@ void sn_engine_reset(struct sn_qp *q)
 	q->zc_state = SN_ZC_NONE; q->zc_offset = 0;
 	q->zc_expect = false; q->zc_total = q->zc_received = 0;
 	q->zc_mr = NULL; q->zc_address = 0;
-	q->zc_read_armed = false; q->zc_held = false;
+	q->zc_read_armed = false; q->zc_held = false; q->zc_held_link = NULL;
 	q->zc_read_staged = false; q->response_fallback = false;
 	q->zc_read_reply_ready = false;
 	q->zc_send_fault = 0; q->zc_ready_held = false; q->send_staged = false;
@@ -905,7 +960,7 @@ static void sn_receive_zc(struct sn_qp *q, const struct sn_header *h)
 		 * response lands, and neither ever answers. Observed on hardware as
 		 * IBV_WC_RETRY_EXC_ERR on iteration 1 with zc_bursts 0 on both hosts:
 		 * descriptors exchanged, no response, no bad_frames. */
-		q->zc_held = true; q->zc_held_header = *h;
+		q->zc_held = true; q->zc_held_header = *h; q->zc_held_link = q->in_link;
 		return;
 	}
 	/* A new operation implicitly acknowledges the previous READ response, so a
@@ -1438,23 +1493,24 @@ void sn_engine_progress(struct sn_device *d)
 			sn_link_quarantine(d, x);
 		}
 	}
-	/* Notices of our quarantined links, on every up link, until acknowledged. */
-	for (i = 0; i < SN_MAX_LINKS; i++) {
-		struct sn_link *x = d->links[i];
+	/* Notices of our quarantined pairings, on every up link, until
+	 * acknowledged; also those of links since detached. */
+	for (i = 0; i < SN_DOWN_SLOTS; i++) {
+		struct sn_down *s = &d->downs[i];
 		unsigned int j;
 
-		if (!x || !x->down_pending || now < x->next_down) continue;
+		if (!s->pending || now < s->next) continue;
 		for (j = 0; j < SN_MAX_LINKS; j++) {
 			struct sn_header n = {0};
 
 			if (!sn_link_up(d->links[j])) continue;
 			n.opcode = SN_LINK_DOWN;
 			n.sequence = d->token_hi; n.ack_sequence = d->token_lo;
-			n.src_epoch = x->down_n; n.dst_epoch = x->down_p;
+			n.src_epoch = s->n; n.dst_epoch = s->p;
 			n.status = SN_LINK_NOTICE;
 			sn_link_send(d->links[j], &n, NULL, true);
 		}
-		x->next_down = now + SN_LINK_HELLO_NS;
+		s->next = now + SN_LINK_HELLO_NS;
 	}
 	for (i = 0; i < SN_MAX_LINKS; i++) {
 		struct sn_link *l = d->links[i];
@@ -1530,6 +1586,10 @@ void sn_engine_progress(struct sn_device *d)
 	if (q->zc_held && !q->zc_expect) {
 		h = q->zc_held_header;
 		q->zc_held = false;
+		/* Its ZC_READY goes back where it came from, not where the
+		 * peer's latest request (perhaps a READ_PROBE) arrived. */
+		q->in_link = q->zc_held_link;
+		q->zc_held_link = NULL;
 		sn_receive_zc(q, &h);
 	}
 	/* A response whose link died waits for the requester's next attempt. */
@@ -1808,8 +1868,11 @@ void sn_engine_progress(struct sn_device *d)
 		case SN_ZC_SENDING:
 			/* One outbound burst at a time: a zero-copy READ response owns the
 			 * data TX ring until its READ_ACK. A burst that has already started
-			 * queueing always finishes, so neither side can wait on the other. */
-			if (!q->zc_offset && sn_response_zc(q)) { ret = 0; break; }
+			 * queueing always finishes, so neither side can wait on the other.
+			 * A response whose link died holds nothing on any live ring and
+			 * waits for the requester's next attempt, which may itself wait
+			 * for this burst to land: it does not hold the ring. */
+			if (!q->zc_offset && sn_response_zc(q) && q->resp_link) { ret = 0; break; }
 			{
 				u32 queued = q->zc_offset, framed = q->stripe_offset;
 

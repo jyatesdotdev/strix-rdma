@@ -156,9 +156,33 @@ struct sn_mr_map *sn_mr_mapping(struct sn_link *l, struct sn_mr *m)
 		if (m->map[i].dev)
 			continue;
 		ret = sn_mr_map_cpu(m, &m->map[i], dev);
-		return ret ? ERR_PTR(ret) : &m->map[i];
+		if (ret)
+			return ERR_PTR(ret);
+		map = &m->map[i];
+		break;
 	}
-	return ERR_PTR(-ENOSPC);
+	if (!map)
+		return ERR_PTR(-ENOSPC);
+	/* Grouped: map for the other links' NHIs now, at first use, rather than
+	 * under d->lock at the moment a failover needs them. Best effort; a
+	 * failure here retries on use there. */
+	if (l->device->grouped) {
+		struct sn_device *d = l->device;
+
+		for (i = 0; i < SN_MAX_LINKS; i++) {
+			struct sn_link *x = d->links[i];
+			unsigned int j;
+
+			if (!x || x == l || sn_mr_find_map(m, sn_link_nhi(x)))
+				continue;
+			for (j = 0; j < SN_MR_MAPS; j++)
+				if (!m->map[j].dev) {
+					sn_mr_map_cpu(m, &m->map[j], sn_link_nhi(x));
+					break;
+				}
+		}
+	}
+	return map;
 }
 /* NHI DMA address for an iova inside the MR, and the contiguous bytes
  * available there (bounded by the DMA segment). Never spans segments. */
@@ -190,7 +214,9 @@ dma_addr_t sn_mr_dma(struct sn_mr *m, struct sn_mr_map *map, u64 address, u32 *m
 }
 /* Every supported NHI in the system, with a reference each. A grouped GPU MR
  * is mapped for all of them at registration: only registration has the
- * DMA-BUF fd, and a failover attempt may burst through either cable. */
+ * DMA-BUF fd, and a failover attempt may burst through either cable. Strix
+ * Halo has exactly two (SN_MR_MAPS); on a machine with more, a link on an
+ * NHI beyond the first two could not take a GPU MR zero-copy. */
 static unsigned int sn_nhis(struct device **devs, unsigned int max)
 {
 	struct pci_dev *p = NULL;
