@@ -208,48 +208,6 @@ int sn_link_error(struct sn_link *l, int err)
 	return -EAGAIN;
 }
 
-/* Grouped: a new link's rings take fresh NHI ring numbers, round robin,
- * instead of the lowest free ones its predecessor just released. A cable
- * pulled in the middle of heavy bursts left its re-plugged successor unable to
- * send a single frame until a power cycle, on rings with the same numbers
- * (2026-10-25); the suspect is E2E credit state the NHI keeps per ring. Rings
- * whose number is taken are skipped without asking the core, which warns. */
-static atomic_t sn_ring_rotor = ATOMIC_INIT(0);
-static int sn_fresh_hop(struct sn_link *l, struct tb_nhi *nhi, bool tx)
-{
-	unsigned int n = nhi->hop_count, i, start;
-
-	if (!l->device->grouped || n < 6)
-		return -1;
-	start = atomic_inc_return(&sn_ring_rotor);
-	/* 2 .. n - 1: ring 0 is the control channel, 1 may be E2E-reserved. */
-	for (i = 0; i < n - 2; i++) {
-		unsigned int hop = 2 + (start + i) % (n - 2);
-
-		if (!(tx ? READ_ONCE(nhi->tx_rings[hop]) : READ_ONCE(nhi->rx_rings[hop])))
-			return hop;
-	}
-	return -1;
-}
-static struct tb_ring *sn_ring_alloc_tx(struct sn_link *l, struct tb_nhi *nhi, unsigned int flags)
-{
-	struct tb_ring *r = tb_ring_alloc_tx(nhi, sn_fresh_hop(l, nhi, true), SN_RING_SIZE, flags);
-
-	return r ?: tb_ring_alloc_tx(nhi, -1, SN_RING_SIZE, flags);
-}
-/* The RX ring takes its TX partner's number when free, as -1 would. */
-static struct tb_ring *sn_ring_alloc_rx(struct sn_link *l, struct tb_nhi *nhi, unsigned int flags,
-					int e2e_tx_hop, void (*start_poll)(void *), void *data)
-{
-	int hop = -1;
-	struct tb_ring *r;
-
-	if (l->device->grouped)
-		hop = !READ_ONCE(nhi->rx_rings[e2e_tx_hop]) ? e2e_tx_hop : sn_fresh_hop(l, nhi, false);
-	r = tb_ring_alloc_rx(nhi, hop, SN_RING_SIZE, flags, e2e_tx_hop, BIT(1), BIT(2), start_poll, data);
-	return r ?: tb_ring_alloc_rx(nhi, -1, SN_RING_SIZE, flags, e2e_tx_hop, BIT(1), BIT(2), start_poll, data);
-}
-
 /* ---- Zero-copy data plane: header-less payload frames over a second ring
  * pair, DMA'd directly from/to the application's registered-MR pages. */
 
@@ -278,12 +236,13 @@ int sn_data_rings_start(struct sn_link *l)
 	if (l->out_hop2 < 0 || l->in_hop2 < 0)
 		return -ENOMEM;
 	if (!l->data_tx_ring) {
-		l->data_tx_ring = sn_ring_alloc_tx(l, xd->tb->nhi,
+		l->data_tx_ring = tb_ring_alloc_tx(xd->tb->nhi, -1, SN_RING_SIZE,
 						 RING_FLAG_FRAME | RING_FLAG_E2E);
 		if (!l->data_tx_ring)
 			return -ENOMEM;
-		l->data_rx_ring = sn_ring_alloc_rx(l, xd->tb->nhi,
-			RING_FLAG_FRAME | RING_FLAG_E2E, l->data_tx_ring->hop, NULL, NULL);
+		l->data_rx_ring = tb_ring_alloc_rx(xd->tb->nhi, -1, SN_RING_SIZE,
+			RING_FLAG_FRAME | RING_FLAG_E2E, l->data_tx_ring->hop,
+			BIT(1), BIT(2), NULL, NULL);
 		if (!l->data_rx_ring) {
 			tb_ring_free(l->data_tx_ring); l->data_tx_ring = NULL;
 			return -ENOMEM;
@@ -371,12 +330,13 @@ int sn_rings_start(struct sn_link *l)
 	 * (rounds twelve and seventeen). The hop is still passed: the core only
 	 * consults it when the flag is set. */
 	flags = RING_FLAG_FRAME | (sn_ctl_e2e ? RING_FLAG_E2E : 0);
-	l->tx_ring = sn_ring_alloc_tx(l, xd->tb->nhi, flags);
+	l->tx_ring = tb_ring_alloc_tx(xd->tb->nhi, -1, SN_RING_SIZE, flags);
 	if (!l->tx_ring)
 		return -ENOMEM;
 	l->rx_poll_masked = false;
 	l->rx_polling = sn_ctl_rx_poll;
-	l->rx_ring = sn_ring_alloc_rx(l, xd->tb->nhi, flags, l->tx_ring->hop,
+	l->rx_ring = tb_ring_alloc_rx(xd->tb->nhi, -1, SN_RING_SIZE, flags,
+		l->tx_ring->hop, BIT(1), BIT(2),
 		l->rx_polling ? sn_rx_start_poll : NULL, l);
 	if (!l->rx_ring) {
 		ret = -ENOMEM;
