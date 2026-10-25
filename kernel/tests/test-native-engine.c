@@ -100,7 +100,7 @@ struct sn_link {
 	bool faulted;		/* the platform saw it fail (grouped) */
 	bool fault_on_send;	/* model: the next send on it fails, as ring.c marks it */
 	u64 tx_moved_ns;	/* last TX completion, or empty -> queued */
-	u64 tx_done_ns;		/* last TX completion */
+	u64 tx_stall_at;	/* the stall already counted */
 	/* Model: rings up, rings stopped (quarantine), its TX packet queue. */
 	bool ready, stopped;
 	struct packet *packets;
@@ -119,6 +119,7 @@ struct sn_device {
 	bool dead;
 	struct sn_link *links[SN_MAX_LINKS];
 	struct sn_link link_storage[SN_MAX_LINKS];
+	bool grouped;		/* rail_group (two-link tests) */
 	u64 token_hi, token_lo, peer_token_hi, peer_token_lo, link_quarantines;
 	u64 link_silences, attempts_superseded, last_engine_ns, link_faults, link_tx_stalls;
 	u64 attempts_restarted;
@@ -530,7 +531,7 @@ static void deliver(struct sn_device *from, struct sn_device *to, int *drop_opco
 			 * no longer harvested and its ring stops at quarantine. */
 			else if (tl && !tl->stopped && !tl->faulted) sn_engine_receive(to, tl, p->data, p->bytes);
 			*fl->head = (*fl->head + 1) % SN_RING_SIZE; (*fl->count)--;
-			fl->tx_moved_ns = fl->tx_done_ns = now;	/* TX completion */
+			fl->tx_moved_ns = now;		/* TX completion */
 		}
 	}
 }
@@ -2527,6 +2528,7 @@ static struct sn_device *pair2(struct sn_device **b)
 	struct sn_device *a = zc_pair(b);
 
 	add_link(a, 10, 20); add_link(*b, 20, 10);
+	a->grouped = (*b)->grouped = true;
 	return a;
 }
 enum { FO_SEND, FO_SEND_ZC, FO_WRITE_ZC, FO_WRITE_STRIPED, FO_WRITE_IMM, FO_READ, FO_READ_ZC, FO_CASES };
@@ -2675,16 +2677,16 @@ static void test_link_silence(void)
 	release(a); release(b);
 	puts("ok 59 - silence quarantines an up link after a second, never the last link, and not across a local stall");
 }
-/* A control TX ring that stops completing quarantines its link after
- * SN_LINK_TX_STALL_NS, the peer following on SN_LINK_DOWN; never the last
- * link. (A local stall restarting the clock is the end of test 59.) */
+/* A control frame held 100 ms is counted, once per stall, and never acted on:
+ * this NHI withholds lone frames, so it is no evidence of a dead link. The peer,
+ * hearing nothing, quarantines the link for silence and says so on the other. */
 static void test_link_tx_stall(void)
 {
 	struct sn_device *b, *a = pair2(&b);
 	struct sn_link *l0 = a->links[0];
 	unsigned int i;
 
-	for (i = 0; i < 300 && l0->lstate != SN_LS_QUARANTINED; i++) {
+	for (i = 0; i < 300; i++) {
 		now += 1000000;
 		sn_engine_progress(a); sn_engine_progress(b);
 		a->links[0] = NULL;			/* a's link-0 frames never complete */
@@ -2692,27 +2694,28 @@ static void test_link_tx_stall(void)
 		a->links[0] = l0;
 		deliver(b, a, NULL);
 	}
-	assert(l0->lstate == SN_LS_QUARANTINED && a->link_tx_stalls == 1 && !a->link_silences);
-	assert(i >= 99 && i < 110);			/* about SN_LINK_TX_STALL_NS */
-	for (i = 0; i < 300 && b->links[0]->lstate != SN_LS_QUARANTINED; i++) step(a, b, NULL, NULL);
-	assert(b->links[0]->lstate == SN_LS_QUARANTINED && i < 10);
+	assert(l0->lstate != SN_LS_QUARANTINED && a->link_tx_stalls == 1 && !a->errors);
+	/* b hears nothing on cable 0: silence, then the notice reaches a. */
+	for (i = 0; i < 1200 && l0->lstate != SN_LS_QUARANTINED; i++) {
+		now += 1000000;
+		sn_engine_progress(a); sn_engine_progress(b);
+		a->links[0] = NULL; deliver(a, b, NULL); a->links[0] = l0;
+		deliver(b, a, NULL);
+	}
+	assert(l0->lstate == SN_LS_QUARANTINED && b->link_silences == 1 && a->link_quarantines == 1);
 	assert(a->links[1]->lstate != SN_LS_QUARANTINED && !a->errors && !b->errors);
 	release(a); release(b);
-	/* A stalled peer poller stalls both links: neither qualifies. */
+	/* A stalled peer stalls both links: counted, nothing quarantined. */
 	a = pair2(&b);
-	for (i = 0; i < 300; i++) {
-		now += 1000000;
-		sn_engine_progress(a);			/* b takes nothing for 300 ms */
-	}
+	for (i = 0; i < 300; i++) { now += 1000000; sn_engine_progress(a); }
 	assert(a->links[0]->lstate != SN_LS_QUARANTINED && a->links[1]->lstate != SN_LS_QUARANTINED);
-	assert(!a->link_tx_stalls);
 	release(a); release(b);
-	/* The last link is never quarantined for it. */
+	/* Ungrouped, nothing is counted. */
 	a = endpoint(10, 20, 100, 200);
 	for (i = 0; i < 500; i++) { now += 1000000; sn_engine_progress(a); }
 	assert(a->links[0]->lstate != SN_LS_QUARANTINED && !a->link_tx_stalls);
 	release(a);
-	puts("ok 60 - a stalled control TX ring quarantines its link after 100 ms while another link moves, the peer following; not when the peer stalls every link; never the last link");
+	puts("ok 60 - a control frame held 100 ms is counted once per stall and never quarantines (the NHI withholds lone frames); the peer's silence takes a dead link down");
 }
 /* A link whose service is removed mid-operation (grouped detach), on either
  * side: the operation completes over the other link, the peer quarantines its
@@ -2896,7 +2899,7 @@ static void test_fault_within_pass(void)
 	assert(a->links[0]->lstate == SN_LS_QUARANTINED && a->link_faults == 1);
 	assert(a->links[1]->lstate != SN_LS_QUARANTINED && !a->errors && a->qp->attr.qp_state == IB_QPS_RTS);
 	release(a); release(b);
-	puts("ok 64 - a link that fails within a pass no longer counts as the other up link for silence or TX stall");
+	puts("ok 64 - a link that fails within a pass no longer counts as the other up link for silence");
 }
 int main(void)
 {

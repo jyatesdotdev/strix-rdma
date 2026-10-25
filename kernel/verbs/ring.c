@@ -431,7 +431,7 @@ static bool sn_link_tx_reap(struct sn_link *l)
 		reaped = true;
 	}
 	if (reaped)
-		l->tx_moved_ns = l->tx_done_ns = ktime_get_ns();
+		l->tx_moved_ns = ktime_get_ns();
 	return canceled;
 }
 int sn_link_send(struct sn_link *l, struct sn_header *h, const void *payload, bool control)

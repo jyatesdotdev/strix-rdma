@@ -133,14 +133,19 @@ rings exist; the first frame it sends is never dropped for a missing echo.
 
 **Liveness.** `last_rx` is refreshed only by frames of the current pairing.
 Quarantine causes: service removal; `is_unplugged` or `native_dma_stopping`;
-a canceled slot, failed repost, CRC or overrun on any of the link's rings;
-control TX frames queued with no completion for 100 ms; a token, nonce or
-echo mismatch; `SN_LINK_DOWN` from the peer; and silence of an up link for
-1 s. Silence and the TX stall count only time the local poller actually ran
-(a pass gap longer than 50 ms restarts both clocks), and neither ever
-quarantines the **last** up link: the QP's own retry budget handles a dead
-last link, and a stall of the peer's poller, which would stall every link at
-once, must not end the session. (v4 as reviewed exempted silence only.)
+a canceled slot, failed repost, CRC or overrun on any of the link's rings; a
+token, nonce or echo mismatch; `SN_LINK_DOWN` from the peer; and silence of an
+up link for 1 s. Silence counts only time the local poller actually ran (a
+pass gap longer than 50 ms restarts the clock), and never quarantines the
+**last** up link: the QP's own retry budget handles a dead last link.
+
+**No TX-stall quarantine.** v4 as reviewed also quarantined a link whose
+control TX frames sat 100 ms with none completing. This NHI withholds a lone
+final frame for more than 67 ms (`docs/ZEROCOPY_VERBS.md`, round twelve), and
+an idle grouped link sends exactly such frames, one LINK_HELLO per period: on
+hardware the rule took a healthy link down at boot (2026-10-25). It is now a
+counter, `link_tx_stalls`. A link that truly cannot send goes silent to the
+peer, which quarantines it for silence and says so on the other link.
 
 The platform reports link failures it sees inside a send or a ring harvest by
 marking the link **faulted**; the engine quarantines it at the start of its

@@ -311,9 +311,9 @@ struct sn_link {
 	 * and sends on it meanwhile report -EAGAIN. */
 	bool faulted;
 	/* When the control TX ring last completed a frame, or last went from
-	 * empty to holding one (SN_LINK_TX_STALL_NS); and when it last
-	 * completed one (proof the peer takes frames on this link). */
-	u64 tx_moved_ns, tx_done_ns;
+	 * empty to holding one; the stall already counted (link_tx_stalls,
+	 * SN_LINK_TX_STALL_NS: diagnostic only). */
+	u64 tx_moved_ns, tx_stall_at;
 	/* Grouped lifecycle (main.c), under sn_groups_lock: on the pending list
 	 * until the rendezvous attaches it to its peer's group; being removed;
 	 * held by the rendezvous work right now; in a group (device set). */

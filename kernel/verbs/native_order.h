@@ -110,8 +110,8 @@ static inline int sn_rnr_retry_take(unsigned int *used, unsigned int limit)
  * is the last; a gap between engine passes this long restarts the clock. */
 #define SN_LINK_SILENCE_NS	1000000000ULL
 #define SN_PASS_GAP_NS		50000000ULL
-/* Control TX frames queued this long with none completing: the peer takes
- * nothing on that link. Same exemptions as silence. */
+/* Control TX frames queued this long with none completing are counted
+ * (link_tx_stalls); this NHI withholds lone frames, so it is not a fault. */
 #define SN_LINK_TX_STALL_NS	100000000ULL
 /* Quarantined pairings still being announced (SN_LINK_DOWN), per device. */
 #define SN_DOWN_SLOTS		4U

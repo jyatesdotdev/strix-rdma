@@ -241,8 +241,10 @@ out-of-tree reproduction; the executed build used an owned in-container tree.
   the faux parent. A link that fails with its cable in stays out until its
   services are re-probed (re-plug); nothing restarts in place.
   `native_stats` shows `grouped`, the link counters (`link_quarantines`,
-  `link_silences`, `link_tx_stalls`, `link_faults`, `attempts_superseded`,
-  `link_attaches`, `link_detaches`) and one `linkN` line per slot.
+  `link_silences`, `link_faults`, `attempts_superseded`,
+  `attempts_restarted`, `link_attaches`, `link_detaches`; `link_tx_stalls`
+  counts control frames held 100 ms, a diagnostic of the NHI's withheld lone
+  frames, never acted on) and one `linkN` line per slot.
 - `link_fault` (0644, default 0): diagnostic; writing N marks link slot N-1
   of the next grouped device to pass as failed, once, as if its ring had.
   The link is quarantined until re-plug; the QP carries on over the other.

@@ -234,22 +234,6 @@ static bool sn_other_link_up(struct sn_device *d, const struct sn_link *l)
 			return true;
 	return false;
 }
-/* The peer took a control frame on another up link since l's TX last moved:
- * l's stall is l's own. A stalled peer poller stalls every link at once, and
- * then no link qualifies. Every up link sends a LINK_HELLO each
- * SN_LINK_HELLO_NS, so a healthy one always has something to complete. */
-static bool sn_other_link_took(struct sn_device *d, const struct sn_link *l)
-{
-	unsigned int i;
-
-	for (i = 0; i < SN_MAX_LINKS; i++) {
-		struct sn_link *x = d->links[i];
-
-		if (x != l && sn_link_up(x) && x->tx_done_ns > l->tx_moved_ns)
-			return true;
-	}
-	return false;
-}
 /* LINK_HELLO every SN_LINK_HELLO_NS, and at once when the recorded peer
  * nonce changes. Not activity: an idle pair must go quiet. */
 static void sn_link_progress(struct sn_device *d, struct sn_link *l, u64 now)
@@ -259,26 +243,29 @@ static void sn_link_progress(struct sn_device *d, struct sn_link *l, u64 now)
 	if (l->lstate == SN_LS_QUARANTINED || !sn_link_local_ready(l))
 		return;
 	/* Silence: no frame of this pairing for SN_LINK_SILENCE_NS of local
-	 * running time; or control frames queued SN_LINK_TX_STALL_NS with none
-	 * completing, so the peer takes nothing on this link. Never the last up
-	 * link: the QP's own retry budget handles a dead last link, and one
-	 * stall (local, or the peer's on every link at once) must not take every
-	 * link down. */
-	if (sn_link_up(l) && sn_other_link_up(d, l)) {
-		/* Both clocks may be newer than now: frames this pass already
-		 * sent or received stamp them. */
-		if (now >= l->last_rx_ns + SN_LINK_SILENCE_NS) {
-			d->link_silences++;
-			sn_link_quarantine(d, l);
-			return;
-		}
-		/* sn_link_tx_queued() reaps, which may move the clock. */
-		if (now >= l->tx_moved_ns + SN_LINK_TX_STALL_NS && sn_link_tx_queued(l) &&
-		    now >= l->tx_moved_ns + SN_LINK_TX_STALL_NS && sn_other_link_took(d, l)) {
-			d->link_tx_stalls++;
-			sn_link_quarantine(d, l);
-			return;
-		}
+	 * running time. Never the last up link: the QP's own retry budget
+	 * handles a dead last link, and one local stall must not take every
+	 * link down at once. The clock may be newer than now: frames this pass
+	 * already received stamp it. */
+	if (sn_link_up(l) && sn_other_link_up(d, l) &&
+	    now >= l->last_rx_ns + SN_LINK_SILENCE_NS) {
+		d->link_silences++;
+		sn_link_quarantine(d, l);
+		return;
+	}
+	/* A control frame held SN_LINK_TX_STALL_NS without completing is
+	 * counted, never acted on: this NHI withholds a lone final frame for
+	 * more than 67 ms (docs/ZEROCOPY_VERBS.md, round twelve), and an idle
+	 * grouped link sends exactly such frames, one LINK_HELLO per period;
+	 * quarantining for it took a healthy link down at boot (2026-10-25). A
+	 * link that truly cannot send goes silent to the peer, which
+	 * quarantines it and says so on the other link. sn_link_tx_queued()
+	 * reaps, which may move the clock; one count per stall. */
+	if (d->grouped && sn_link_up(l) && l->tx_stall_at != l->tx_moved_ns &&
+	    now >= l->tx_moved_ns + SN_LINK_TX_STALL_NS && sn_link_tx_queued(l) &&
+	    now >= l->tx_moved_ns + SN_LINK_TX_STALL_NS) {
+		l->tx_stall_at = l->tx_moved_ns;
+		d->link_tx_stalls++;
 	}
 	if (!l->hello_due && now < l->next_link_hello)
 		return;
