@@ -1,441 +1,334 @@
-# Rail groups: one verbs device over two Thunderbolt links
+# Rail groups: one verbs device over two Thunderbolt links, with recovery
 
-Status: rail grouping is a revised design, **not yet approved or implemented**.
-The current driver still uses wire v3 and independent devices.
-Only the independently useful data-ring batching prerequisite below is
-implemented and hardware-validated. Grouping remains gated; nothing has been
-pushed.
+Status: **design v4, implementation starting (stage 3).** The driver still
+speaks wire v3 and gives each cable its own device. Done and validated on
+hardware: bounded data-ring batching (`b7ab7d6`), DMA stopped before flush
+CQEs (`b51fc2f`), per-cable state split into `struct sn_link` (`f6fa9df`).
+Nothing has been pushed.
 
-## Objective and evidence boundary
+## Requirements
 
-One `ib_device` per peer host, with its RC QP spreading large SEND, WRITE and
-WRITE-with-immediate operations across two USB4 links. Keep READ on one link.
-Keep the independent-device mode available. Preserve byte-exact SEND smoke and
-`write 200`, small-operation latency, and NPU access: **no IOMMU changes**.
+One `ib_device` per peer host. Small operations, latency and NPU access (IOMMU
+unchanged) are not regressed; SEND smoke and `write 200` stay byte-exact; the
+independent-device mode (`rail_group=0`) stays available. Recovery (owner
+requirement, 2026-10-24):
 
-On the lab pair the links use different NHI PCI functions, `c4:00.5` and
-`c4:00.6`. Independent `strix-verbs-tp2` flows on the two existing devices
-achieved about 2.39 and 2.37 GB/s each way at 20 MiB. This establishes hardware
-capacity, **not** one-QP throughput, one-poller capacity, or tail latency.
-Measurements and previous single-link limitations: `docs/ZEROCOPY_VERBS.md`,
-particularly rounds nine, eleven, twelve, eighteen, twenty and twenty-one.
+1. Pulling **either** cable, idle or mid-transfer, does not take the device
+   down and the QP survives: in-flight operations complete over the remaining
+   cable, without corruption and without an application error.
+2. Re-plugging the cable rejoins it automatically: no reboot, module reload or
+   application action.
+3. Which cable probed first does not matter.
+4. Only losing every cable ends the session (QP error); the device then goes
+   with its last cable, as a single cable's device does today.
 
-The first proposal overpromised automatic failover and promotion. Those are
-not prerequisites for extra bandwidth and are deferred. Initial grouped mode
-will be opt-in until its gates pass. There is no claim of transparent recovery
-from pulling either cable during an operation.
+Then bandwidth: one QP spreads large SEND/WRITE over both cables' rings.
 
-## Review disposition
+Out of scope: more than two cables per peer, striping READ, suspend/resume
+(still refused), thunderbolt-net on grouped links.
 
-First review workflow: `5b334283-cfd0-43da-8d4d-86b7a6e5ce82` (2026-10-24).
-Protocol and lifecycle verdicts: UNSOUND; performance: NEEDS CHANGES. Three
-native reviews completed; the additional Codex review failed authentication
-and supplied **no review**. These were static reviews, not runtime tests.
+## Review history
 
-| Finding | Disposition / revised constraint |
+Three design-review rounds, all static, all fresh-context:
+
+| Round | Design | Verdicts | Outcome |
+|---|---|---|---|
+| 1 (`5b334283`, 2026-10-24) | v1: fixed session link, promotion | protocol, lifecycle UNSOUND; performance NEEDS CHANGES | rejected |
+| 2 (follow-ups) | v2: deferred recovery | repairs accepted at contract level | scope rejected by the owner: recovery is required |
+| 3 (`7e409141`, Opus) | v3: session on any link, per-segment repair, in-place bilateral restart | protocol, lifecycle UNSOUND; simplicity NEEDS CHANGES | v4 below |
+
+Round 3's blocking findings and v4's answers:
+
+| Finding | v4 |
 |---|---|
-| Delayed HELLO_ACKs can pin peers to different links after rotation | Accept. No timeout rotation in the initial design. S is immutable within a device lifetime; its loss fails closed. |
-| REPLAN can race READY for an older plan | Accept. Exact-plan refusal is sticky; fallback is one-way per sequence. No READY may ever have been issued for a refused plan. |
-| Association epochs do not retire a restarted secondary data ring | Accept. Add link incarnation challenges; quarantine restarted secondary rings. Control association alone never re-enables D1. |
-| `kthread_park()` waits forever without cooperative poller support | Accept. Explicit park acknowledgement and sleep predicate required; no outside-lock traversal survives acknowledgement. |
-| Promotion can queue work after `cancel_work_sync()` | Accept. Remove promotion from initial scope; orphans remain inert. |
-| Flush may release the last MR reference before D1 stops DMA | Accept, strengthened after follow-up: join affected DMA before exposing its CQE; pin references or holding the device mutex alone do not protect immediate buffer reuse. |
-| Shared thread pointer races between member shutdown and removal | Accept. One group-wide lifecycle owner covers both callbacks, not just probe/remove. |
-| DMA-BUF import can finish into a detached or reused link slot | Accept. Reference the DMA device and incarnation across import; revalidate on publication. |
-| Waiting for path release with the poller parked stalls healthy S | Accept. Park only to unpublish and stop local DMA; retry path release with S running and detached resources retained. |
-| Single-poller CPU feasibility is tested too late | Accept. Move batching and the feasibility gate ahead of four-way DMA/lifecycle expansion. |
-| More data rings add withheld-final-frame tail opportunities | Accept. F1-only is a useful checkpoint; mean, elapsed throughput and tails gate D1, not medians alone. |
-| Grouped `rails=1` hides grouping overhead in the latency baseline | Accept. Compare against the committed independent-device implementation too; use matched boots when grouping is load-time-only. |
-| Weights are undefined for tiny messages / percentages >=100 | Accept. Define total parameter behavior before using unsigned weight arithmetic. |
-| Additional parent hardware check: router UUID is not host identity; native GIDs collide | Confirmed on both hosts. Require explicit shared host-instance discovery before grouping or leader selection; see below. |
+| No rule takes an up link down when the peer's incarnation changes; a one-sided restart leaves a link half-open forever | A peer nonce change, or an echo of a nonce that is not ours, on an associated link **quarantines** it. Liveness counts only frames of the current pairing |
+| In-place ring and path restart is the operation that wedged a router, and v3 ran it automatically on both hosts | **No in-place restart.** A link that goes down while its service stays bound is quarantined until its service is re-probed. Re-plug re-probes through XDomain removal, which is proven on this hardware (`kernel/verbs/README.md`, hot-unplug test) |
+| The QP retry budget (8 × 67 ms ≈ 0.54 s) is shorter than 1 s silence detection; retransmits never change link | Retransmits **alternate across up links**; replies go on the link the request arrived on. A one-way wedge cannot exhaust the budget while another link works |
+| `SN_LINK_DOWN` was one best-effort frame that every ordering fence depended on | Per-link must-send slot, retransmitted until acknowledged; superseding attempts also carry the dead nonce themselves |
+| Framed segments bound to no incarnation; per-segment repair underspecified | Stage 3 has no cross-link segments. Failure of a link **supersedes the whole attempt**: the operation restarts as attempt n+1 on a surviving link |
+| Link-scoped send/receive errors still fail the QP | ENOLINK, canceled slots, repost failures and CRC/overrun on a link quarantine that link; the QP fails only when no link is up |
+| Concurrent detaches (pull both) corrupt parking and free the group twice | Per-group lifecycle mutex with a park refcount; `DYING` state; the group is freed only through its kref, whose release calls `ib_dealloc_device` |
+| Rendezvous work can use a removed service or attach after remove; unload can orphan a group | `get_device` on the service, a busy flag that remove waits for, a private ordered workqueue, unload order block → cancel → unregister |
+| Faux name collides on re-creation; racing creators register visible devices | Name carries a serial; one ordered creator, so no race path |
+| Nothing publishes the token for a pending link | Published at probe and retried by the rendezvous work |
+| LINK frames count as activity: idle hosts would keepalive forever | LINK frames and session HELLOs are not activity (as `SN_CREDIT` already is) |
+| Asymmetric "up" for a HELLO period drops frames sent once | Frames are **accepted** once the peer incarnation is recorded; only **sending** waits for the echo |
+| RNR/STAGED/READY not attempt-tagged | Every attempt is numbered; READY, RNR and STAGED echo it and are ignored for other attempts |
+| Three rings on one poller not shown feasible | Striping stages gated on measured poller CPU and compared against two independent devices striped by the application |
+| Stage "wire v4 on one link" rewrote validated recovery logic it could not exercise | Reordered: recovery (whole-attempt failover) first; plans/masks only in the striping stage; every stage reruns the round-11/13 fault suites |
 
-The revised contracts below require executable tests and a focused follow-up
-review. Removing a feature is not evidence that all remaining races are fixed.
+Decided, not deferred: a link that fails **without** its cable being pulled
+(ring error, silence, peer restart while our service stays bound) stays out
+until its cable is re-plugged or both services are rebound; the other cable
+carries on. In-place restart may come later only as an opt-in with hardware
+evidence for both restart orders.
 
-## Delivery ledger and dependency gates
-
-One parent writer owns this checkout. Read-only reviews can run in parallel;
-changes to shared protocol/header/ring state are integrated serially. The
-prerequisite batching change is independent of the new wire/grouping design.
-Host maintenance runs concurrently; quiet A/B workload arms are serialized
-because they share both hosts and the measured rings. With user permission,
-standalone gufo is stopped during measurement and restored on both hosts after
-verification. Evidence/scripts live outside the repository under
-`~/.cache/strix-rdma-lab/rail-batch-a1847691ba7b/` on the Mac.
-
-| Unit | State | Prerequisite and evidence required |
-|---|---|---|
-| Commit tested v3 work; do not push | Done | Four commits through `4b61382` |
-| First adversarial review and disposition | Done, design rejected/revised | Saved protocol/lifecycle/performance reports |
-| Bounded data-ring enqueue/repost batching | Validated | Two code reviews, 88 offline checks, six sanitizer-tested adapters, nine compiled mutations, both kernel builds and initial/controlled hardware arms pass |
-| Baseline A on current live v3 modules | Passed | Full quiet suite passed; SEND n=5 range 1921–1929 MiB/s/direction; logs/profile saved; this A boot predates B, so CPU/latency comparisons remain boot-confounded |
-| Batching install/reboot on max | Passed | Boot ID changed; loaded batching build ID, original parameters/cmdline match; both links ACTIVE, zero-copy live |
-| Batching install/reboot on max2 | Passed | Concurrent transition finished; new boot/build identity, unchanged parameters/cmdline and both links verified |
-| Initial batching B regression suite | Passed | All gates, GPU and perftest pass; SEND n=5 1924–1937 MiB/s/direction; first 5 MiB sample includes a 111 ms maximum |
-| Initial B CPU profile | Rejected as invalid | strix_nhi0 changed from 1-2.0 to 0-2.0 after reboot; profiler incorrectly stayed on 1-2.0 (idle). Do not infer CPU savings from it |
-| B transient recovery gates | Passed | READ fallback, lost/late READY and ACK loss injected on both peers; counters increased, faults cleared, final SEND smoke/WRITE pass |
-| Controlled baseline A2 on max | Passed transition | Fresh baseline boot; monitor rejected a normal Host-is-down reboot interval, then guarded first-load resume verified build/parameters and both links |
-| Controlled baseline A2 on max2 | Passed transition | Same monitor correction; no extra reboot or verbs reload; baseline identity and ACTIVE links verified |
-| Controlled A2 profile and regression | Passed | Physical 1-2.0, CFS/CPU2 and apps CPU6; profiles each placed 10.46 GB/6 s and >2.67M frames each way; no new kernel entries; SEND n=5 1886–1985 MiB/s/direction |
-| Controlled batching B2 on max | Passed transition | Fresh batching boot, matching loaded build ID and unchanged parameters/cmdline; both links ACTIVE |
-| Controlled batching B2 on max2 | Passed transition | Concurrent transition inspected; same identity/parameter/ACTIVE gates pass |
-| Controlled B2 profile and regression | Passed | Correct active link, no new kernel entries; SEND n=5 1937–1942 MiB/s/direction. Doorbell sample share falls, but no material bulk gain or four-ring capacity proof |
-| Restore standalone gufo on max | Passed | Service active/running, /ready and /v1/models pass, zero restarts; default CFS/affinity restored; both links ACTIVE and accel0 present |
-| Restore standalone gufo on max2 | Passed | Concurrent restore inspected; same service/API, scheduling, link and NPU-enumeration checks pass |
-| Shared host-instance identity and discovery | Pending | Router UUIDs differ within each host and native GIDs collide; specify and verify the explicit instance-token exchange |
-| Reviewed link/session and planner models | Pending | Host-instance discovery, revised contract, independently scheduled links and lifecycle tests; not only the old atomic data model |
-| `sn_link` extraction without grouping | Pending | No-behavior-change tests/build and hardware gates; preserve independent mode |
-| Minimal grouping + F1 (three payload rings) | Pending | Lifetime/session review resolved; early one-poller feasibility measurement; no promotion/failover |
-| D1 / CPU MR mappings (four rings) | Pending | F1 tails and application gain established; DMA lifetime tests; coordinated initial ring lifetime |
-| D1 / GPU DMA-BUF attachment | Pending | Referenced import and publication race tests; CPU D1 gates pass |
-| End-to-end application validation | Pending | Every selected path verified; benchmark spread, mean and tails; gufo output comparison |
-
-A two-device/two-QP `strix-verbs-tp2` experiment is a useful application-level
-ceiling with the existing driver. It is not a decision to change gufo or to
-replace the general transport with an application-only solution. Do not add a
-transparent provider-level multiplexer: it would need composite PD/MR/QP and
-completion/key translation, not a small provider change.
-
-## Early performance prerequisite
-
-Native verbs currently uses individual `tb_ring_tx/rx` enqueues. The core
-already has batched enqueue with one IRQ-saving lock round and trailing MMIO
-doorbell (`kernel/zerocopy/0016-*.patch`). Use that API before inventing another.
-
-First change: **data-ring TX and RX only**, at most 16 frames per batch.
-Prepare DMA lookups and slot fields outside the core ring lock. Begin a batch,
-add those frames, commit promptly. Advance ownership heads and byte cursors
-only after successful submission. A failed begin must leave both unchanged.
-Previously committed prefixes remain valid if preparation of a later batch
-fails. Do not hold the core lock across protocol processing, MR lookup/sync,
-callbacks or allocation. Control-ring latency and wire framing stay unchanged.
-
-At 4.7 GB/s each way, half framed / half headerless traffic entails about
-2.33 million payload-frame events/s per host. The earlier one-link profile
-implies roughly 520–630 ns of active poller work/event; the target allows about
-430 ns. Thus one poller needs a substantial measured reduction in active cost.
-Batching addresses core locks/doorbells; later timestamp consolidation and
-completion publication may help, but neither is assumed sufficient. The MR
-lookup cursor is **already** amortized; do not count it as a new saving.
-
-Measure CPU time, elapsed goodput and frame rate. Do not emulate one poller by
-pinning two spinning pollers to one core: scheduler time-slicing dominates that
-experiment. If one poller still saturates, revisit per-link workers with short
-shared critical sections; two workers holding the same whole-pass mutex do
-not provide parallelism.
-
-## Group and session model (not yet implemented)
+## Architecture
 
 ```text
-sn_device: ib_device, PD/QP/CQs/MRs, poller, d->lock, lifecycle ownership
-  parent: service that owns the ib_device's sysfs identity
-  S: session link (stable, not necessarily the local parent)
-  links[2]: sn_link, each with rings, slots, HopIDs, readiness, incarnation
+module: instance token T_local, groups list (sn_groups_lock),
+        private ordered workqueue running the rendezvous work
+group (sn_device, one per peer instance token):
+    faux parent "strix_nhi-<peer token 16 hex>-<serial>"
+    ib_device, PD/QP/CQ/MRs, poller, d->lock, session epochs
+    lifecycle mutex, park count, attached count, state LIVE/DYING
+    links[2]
+link (sn_link, one per XDomain service):
+    service, HopIDs, rings, slots, incarnation nonce N (drawn at probe)
+    peer nonce P, state STARTING/UP/QUARANTINED, per-link control queue,
+    LINK_DOWN slot, last_rx, data landing
 ```
 
-Keep the bound `strixv1` service as the IB device's parent: the userspace
-provider checks `device/driver` against the `strix_nhi` Thunderbolt driver.
-Do **not** group by the XDomain's `remote_uuid` or its derived GID. Neither is
-a host-wide unique identity on this pair (see below). Group only after an
-explicit, matching remote host-instance token has been discovered and confirmed
-on each member. Reject equal local/remote tokens rather than attempting leader
-election. Reserve the member slot under a short groups-list mutex; do not hold that mutex
-across IB unregister, exporter fence waits, thread joins or path-release retries.
-Service drvdata owns a referenced `sn_link`; callbacks must acquire a live group
-reference before accessing it. REMOVING/unload-stopping state prevents new
-attachments. A slot number is not a lifetime identity.
+## Identity and grouping
 
-### Host identity: additional hardware-discovered prerequisite
+- `T_local`: 128 random nonzero bits at module load. Published at probe in each
+  service's native property directory as `inst0`..`inst3` beside `rxhop`/
+  `rxhop2` (probe may take `svc->lock`, never `xd->lock`). `EAGAIN` from
+  `tb_service_try_native_properties_changed` is retried by the rendezvous work.
+- The rendezvous work reads the peer's four words under one `svc->lock` hold
+  (the core replaces `svc->remote_properties` wholesale under it). Read once,
+  at rendezvous. A later change is detected from the token every
+  `SN_LINK_HELLO` carries.
+- Grouping key: the peer token. Equal local and peer tokens are refused.
+- Grouped GIDs: `fe80::` plus the low 64 bits of each instance token. Today's
+  GIDs collide on this pair (`fe80::ffff:ffff:ffff:ffff` on both hosts).
+  `rail_group=0` keeps today's GIDs.
 
-Read-only sysfs checks on 2026-10-24 show:
+## The device and its parent
 
-| Host | Domain 0 router UUID | Domain 1 router UUID |
-|---|---|---|
-| max | `fcdd3804-2021-a5db-ffff-ffffffffffff` | `fcdd3804-2121-a5db-ffff-ffffffffffff` |
-| max2 | `c81b3804-f05d-1889-ffff-ffffffffffff` | `c81b3804-f15d-1889-ffff-ffffffffffff` |
+The ib_device's sysfs parent is a `faux` device, so links come and go without
+the device moving. Children (the ib device, `uverbs_dev->dev.parent`, the
+compat cdev's parent) pin the parent kobject. The faux device is destroyed
+right after `ib_unregister_device`. The provider
+(`providers/strix_nhi/identity.h`) accepts either parent: the thunderbolt
+`strix_nhi` driver, or `faux_driver` with a device name prefixed
+`strix_nhi-`. Only kernel code can create such a device. The device lives
+while at least one link is attached (its service bound).
 
-The remote XDomain UUID on each cable is the opposite router's UUID. Current
-`sn_gid_from_uuid()` copies the low 64 bits: every native GID on both hosts is
-`fe80:0000:0000:0000:ffff:ffff:ffff:ffff`. The first design's GID-based
-leader/grouping rule cannot work; replacing it with full router UUIDs would
-prevent the two links from grouping at all. Do not mask a controller-ID byte
-or assume a vendor-specific UUID pattern.
+## Links
 
-Required discovery contract: one fresh nonzero 128-bit **host-instance token**
-per module load, shared across all that host's NHI services, and a reciprocal
-exchange associating each candidate link with the complete peer token. The
-logical grouped GID must derive from the instance identity rather than the
-colliding router suffix. This is session identity, not authentication or a
-persistent machine ID. A module reload changes the instance and retires all
-old memberships.
+**Incarnation.** `N` is drawn at probe and lives as long as the service is
+bound. No ring or path is restarted in place; paths are disabled only at
+service removal, as today.
 
-The precise v4 discovery encoding and probe-before-grouping lifetime are **not
-yet specified or verified**. Static inline property words (already used for
-rxhop rendezvous) are a candidate, but their full-token snapshot and reciprocal
-confirmation must be tested before use. A partial token, mismatched incarnation
-or unresolved identity must not merge devices. The batching prerequisite does
-not change existing GIDs or claim to repair discovery.
+**Association** is one opcode, `SN_LINK_HELLO`: token (128 bits), sender `N`,
+echoed `P` (0 if none), caps. It is sent every 100 ms on every link that is not
+quarantined, and at once when the recorded `P` changes. At most one is queued
+per link. On receipt:
 
-### S selection: no automatic rotation
+- token ≠ the group's peer token → quarantine (peer instance changed);
+- recorded `P` is 0 → record `P := N_sender`;
+- recorded `P` ≠ 0 and `N_sender` ≠ `P` → quarantine (peer re-probed while we did not);
+- echoed value ≠ 0 and ≠ our `N` → quarantine.
 
-Once the instance-discovery gate passes, the host with the larger full
-host-instance token is leader. It picks one ready link once
-(parent preferred), sends session HELLO only there, and never switches S within
-the device lifetime. While unestablished, the follower may solicit on each link,
-but adopts S only from the leader's HELLO, not from an unsolicited HELLO_ACK.
-Queued handshake messages retain their destination link/incarnation; they do
-not follow a mutable S pointer.
+**Accept and send.** A link **accepts** session and QP frames once `P` is
+recorded, and **sends** them only when **up**: `P` recorded and the peer has
+echoed our `N`. The peer only sends after seeing our echo, by which time our
+rings exist; the first frame it sends is never dropped for a missing echo.
 
-All ordinary session/QP traffic goes over S, including descriptors, READY,
-ACKs, READs, staged fragments and the primary framed segment. The peer on the
-other physical end of the leader-selected cable adopts that cable regardless
-of local enumeration order. Before accepting ACK, require the currently
-selected link and the existing local-epoch echo. Other-link session frames
-are rejected before mutating any epoch, echo, capability, queue or readiness
-state, not merely before establishing readiness. S's loss fails the QP/session; it does **not**
-trigger automatic reselection. Recovery initially requires coordinated reprobe
-or reboot, with all old DMA quiesced. Parent removal unregisters the group.
+**Liveness.** `last_rx` is refreshed only by frames of the current pairing.
+Quarantine causes: service removal; `is_unplugged` or `native_dma_stopping`;
+a canceled slot, failed repost, CRC or overrun on any of the link's rings;
+control TX frames queued with no completion for 100 ms; a token, nonce or
+echo mismatch; `SN_LINK_DOWN` from the peer; and silence of an up link for
+1 s. Silence counts only time the local poller actually ran (a pass gap
+longer than 50 ms restarts the measurement), and silence alone never
+quarantines the **last** up link: the QP's own retry budget handles a dead
+last link.
 
-A mismatched grouped/independent configuration must fail closed for secondary
-use and expose a diagnostic. It must not reinterpret an independent QP as a
-second rail. Keep explicit independent-device mode for compatibility and A/B.
+**Quarantine** (under `d->lock`): stop the link's four rings (`tb_ring_stop`
+joins the callbacks, so no DMA from it can land afterwards); mark it
+QUARANTINED; fail over its in-flight work (below); arm its `SN_LINK_DOWN` on
+every other up link. Paths, HopIDs and slots stay until service removal.
 
-### Secondary association and ring lifetime
+**`SN_LINK_DOWN`** names the dead pairing by both nonces. It lives in a
+per-link must-send slot, not the coalescing control queue, and is resent every
+100 ms until the peer answers with the same pair flagged ACK. A receiver
+whose current pairing matches quarantines that link; it acknowledges any
+notice naming a pairing it has quarantined.
 
-A secondary link starts unassociated and carries no QP payload until a
-same-link LINK_HELLO/ACK exchange proves membership in the current session.
-Include session epoch pair and **both fresh link-incarnation nonces**, with the
-ACK echoing the requester's current nonce. Replaced-ring ACKs are stale even
-when the session survived. Keep tx- and rx-association distinct; each direction
-must prove the condition it uses. Reset invalidates all associations.
+**Re-plug**: XDomain removal detaches the old link on both hosts; the new
+service probes a new link with a new `N`, which rendezvouses into the
+existing group (same peer token) and associates.
 
-A fresh nonce detects stale messages; it does **not** restore E2E credits.
-The first D1 use requires that both rings belong to the coordinated initial
-lifetime. After unilateral ring stop/restart, detach or reset, quarantine D1
-for the remainder of the group lifetime. Store quarantine in group-owned
-identity/incarnation state, not just the current link slot, so replacing the
-slot or recreating the QP cannot erase it. No local rebind or control handshake
-may clear quarantine. Initially, rejoin is deferred until coordinated group
-reinitialization on both hosts. Quarantine F1 too unless independent framed
-recovery has been separately demonstrated. Never restart a secondary RX ring
-to recover a partial burst. No headerless burst is re-sent.
+## Session and routing
 
-## Four-segment plan (wire v4 proposal)
+Session epochs (`SN_HELLO`/`SN_HELLO_ACK`) and the QP binding
+(`SN_BIND`/`SN_BIND_ACK`) belong to the group and are accepted on any link
+that accepts. The session is ready while the epochs match and at least one
+link is up; the port is ACTIVE while it is ready. It resets (QP error) only
+when no link is up.
 
-For total T, contiguous segments are:
+Routing:
+- Each SQ attempt is **bound to one up link**: its descriptor, staged
+  fragments, stripes, data burst and `SN_ZC_READ` all use that link, as one
+  cable does today.
+- Replies (READY, RNR, STAGED, ACK, READ replies, READ_ACK) go on the link the
+  triggering frame arrived on, or on any up link if that one is down.
+- Retransmissions of an attempt's **control** frames (descriptor, probe,
+  READ_PROBE) alternate between up links. Every one is idempotent by sequence
+  and attempt, and its reply follows it back. Data and stripes never move
+  within an attempt.
+- HELLO, BIND and LINK frames, and `SN_CREDIT` keepalives, are per link and
+  are **not** activity.
 
-| Segment | Range | Ring |
-|---|---|---|
-| D0 | `[0,p0)` | S data |
-| D1 | `[p0,p1)` | secondary data (optional) |
-| F1 | `[p1,p2)` | secondary framed/control (optional) |
-| F0 | `[p2,T)` | S framed/control (optional) |
+v3 relied on a single control ring's order in places; with attempts bound to
+one link, that order still holds within an attempt. Across links the causal
+rules are: READY before payload, payload before ACK, ACK before the next
+operation, and `SN_LINK_DOWN` before a superseding attempt on the same link
+(plus the dead nonce in the attempt itself).
 
-The v3 descriptor's `offset` encodes p0 (zero means all T in D0); reserved
-header words 104..111 can encode p1/p2. Zero extension words mean no secondary
-segments. Encode extensions only on zero-copy SEND/WRITE/WRITE_IMM descriptors;
-other opcodes keep those words zero. Wire version becomes 4 **when the new
-codec and engine are integrated**, not for preliminary tests or batching.
+## Whole-attempt failover
 
-D0 is nonempty. Internal boundaries are frame-aligned; T may have a final short
-frame. If T < one frame, use the current unstriped representation (or staged
-path when eligible), not an impossible frame-sized minimum. For a zero-copy
-READ use only S, preserving its existing response/fallback ownership rules.
+Every SQ operation carries an **attempt** number, starting at 1, in
+`ack_sequence` (zero in requests today). READY, RNR and STAGED echo it; a
+reply for another attempt is ignored. `SN_ACK` stays attempt-free: a committed
+operation is committed.
 
-Normalize parameters before arithmetic. Preserve today's `stripe_percent >=
-100` behavior as disabled control striping (effective control weight zero),
-not unsigned `100-percent` wraparound. With percentage 0 both framed segments
-are empty; data-only multirail may use D1 only after its gates. Allocate at
-least one frame to D0 when T permits, then distribute remaining full frames by
-available weights, with any final partial frame assigned once. An absent or
-quarantined ring has zero weight. Test 0,1,99,100,UINT_MAX, tiny T, exact frame
-sizes, 64 MiB and every subset of available rings. Preserve the old single-link
-split exactly where it is valid.
+**When an attempt's link is quarantined** before the operation is ACKed:
 
-### Descriptor/READY/refusal causality
+1. The sender abandons the attempt. The link's rings are already stopped:
+   nothing more of it is sent or lands.
+2. It starts attempt n+1 from scratch (zero-copy state NONE, every offset 0)
+   on a surviving up link, after that link's `SN_LINK_DOWN`. A new
+   zero-copy descriptor, `SN_READ` or `SN_ZC_READ` carries the
+   receiver-side nonce of the dead link as an 8-byte payload (staged data
+   needs none: it never lands by DMA).
+3. No surviving link: the session resets.
 
-Before READY, validate the entire plan, target permissions and mapping
-availability. Do not post any D0 or D1 landing for a plan that will be refused.
-If secondary use is unavailable, retain a **sticky exact-plan refusal** for the
-current binding and sequence and send REPLAN. Every duplicate of that rejected
-plan gets REPLAN, even if association or mapping availability subsequently
-improves. A refused plan must never generate READY, including fault-injection
-and delayed-control queues.
+**Receiver** of an attempt-n+1 frame for its active inbound operation:
+- If the named dead incarnation is still up locally, quarantine it first. The
+  sender's word is authoritative; this makes the restart bilateral without
+  depending on frame order.
+- Discard the superseded attempt: its landing ring is stopped (sync the range
+  for the CPU), stripes and staged assembly reset.
+- Then accept the new attempt like a fresh one: arm the landing on the new
+  link, answer READY(n+1).
+- Already committed (replay): answer the retained ACK. Frames of a
+  superseded attempt, or of a committed sequence, are dropped silently.
 
-The sender latches one plan. It may switch once, only from the refused
-multirail plan to an S-only plan before any payload is sent. A second REPLAN
-cannot replace an accepted S-only plan. Replacement must match the original
-operation identity except its explicitly permitted plan fields. The separate one-way SEND transport fallback is explicitly allowed:
+**READ**: an attempt arms its landing on its bound link and sends
+`SN_ZC_READ` there; the responder bursts on the arrival link. On that link's
+quarantine, the requester starts attempt n+1 on another link. The responder
+abandons the old response (its TX ring is stopped, so it counts as posted and
+drained), resets the offset and bursts on the new arrival link. The existing
+staged fallback (`zc_read_staged`) still covers timeouts on a live link. A
+staged reply that was mid-send restarts from offset 0.
 
-| Current sender path | Reply | Allowed transition |
-|---|---|---|
-| Multirail ZC, WAIT, no payload posted | REPLAN | S-only ZC, same operation identity |
-| Multirail ZC or S-only ZC, WAIT, SEND <= staged limit | STAGED | Staged SEND, same operation identity |
-| S-only ZC or staged SEND | Late REPLAN | Ignore; never return to multirail |
-| Staged SEND | Late READY or STAGED | Ignore; never start a data burst |
-| Any accepted/SENDING/SENT ZC path | Refusal | Do not change plans; fail on incompatible protocol state |
+Overwriting already landed bytes with the same bytes before completion is
+harmless: RC permits retransmission, the source cannot change before
+completion, and the target is unpublished until the CQE.
 
-Thus `multirail ZC -> S-only ZC -> staged SEND` is legal; an arbitrary third
-ZC layout or a backwards transport transition is not. Retain refusal records
-through fallback until the operation commits or the binding retires: a duplicate
-refused multirail descriptor still gets REPLAN, and a descriptor refused for
-alignment still gets STAGED, never READY. Scoped delayed READY state must not
-cross a refused/replacement plan or transport boundary. After commit, existing
-operation-class replay rules govern late descriptors and return the retained
-result without placing bytes again.
+**Flush.** A QP flush stops and joins the data rings of every link that has
+them started (never a quarantined link's freed rings), then publishes CQEs.
+Data rings are reclaimed only at a QP flush, and both QPs must flush before
+they can bind again (generation check), so both ends' data rings restart
+before any new burst. This is today's QP-teardown sequence, validated on
+hardware in rounds 9–13. Within a QP lifetime a live data ring is never
+reclaimed one-sided: arming that fails after a window was posted quarantines
+the link instead.
 
-Before READY, preflight validation and mapping cover the **complete** target
-ranges, but post only an initial bounded window (at most 63 frames) on each
-nonempty data segment. Sliding-window replenishment then progresses independently
-on each ring. Requiring whole-segment preposting would deadlock any segment
-larger than a ring. Once any landing window has been posted, the plan is accepted
-for resource-ownership purposes: if D1 arming fails after D0 posting, quiesce all
-posted landings and fail the QP, never send REPLAN or silently rearm. A duplicate
-descriptor during preparation cannot produce READY until both initial windows
-are armed. No READY is sent on partial-arm failure. Only READY permits
-any of the four payload segments to be sent. A pass feeds all selected segments
-even if one returns EAGAIN; service order rotates under bounded per-ring budgets.
-A segment's completion is retained until **all** segments finish. Only aggregate
-completion publishes receive CQEs, commits replay state and sends ACK. That ACK
-is the cross-link barrier before the next operation. Probes never re-burst and
-must match the complete retained plan even if D0 finished before D1/F1.
+## Lifecycle
 
-No global FIFO between cables is assumed: descriptor-before-READY-before-data
-and all-data-before-ACK-before-next-operation supply the required causality.
-Each framed segment still requires its own in-order offset validation.
+Lock order: group `lifecycle_mutex` → `sn_groups_lock` → `d->lock` → CQ lock
+/ `ring_lock`. The poller never takes the lifecycle mutex. Nobody waits (park,
+`kthread_stop`, `ib_unregister_device`, path-release retry, exporter fences)
+while holding `sn_groups_lock` or `d->lock`.
 
-## DMA and MR ownership
+- **Poller parking** is cooperative (`kthread_should_park()` at the loop top,
+  outside `d->lock`, after every outside-lock traversal; the sleep predicate
+  includes it) and refcounted under the lifecycle mutex: park on 0→1, unpark
+  on 1→0. `links[]` is published with release/acquire for the lock-free
+  pending hint.
+- **Probe**: allocate the link (kref), HopIDs, publish properties, add to the
+  pending list, queue the rendezvous work. Drvdata is the link.
+- **Rendezvous** (private ordered workqueue): for each pending, non-REMOVING
+  link, take `get_device(&svc->dev)` and set `rendezvous_busy` under
+  `sn_groups_lock`. Retry publishing; read the peer token and rxhops. Find the
+  LIVE group for the token, or create one outside the lock (faux device,
+  ib_device, poller, registration). Then, under `sn_groups_lock` nested with
+  `d->lock`, re-check REMOVING, unloading and LIVE, and insert. Clear busy,
+  `put_device`, wake waiters. A group created for a link that went away is
+  torn down by the same work. It is the only creator.
+- **Remove** (service): mark REMOVING under `sn_groups_lock`, wait until
+  `rendezvous_busy` clears. Pending: unlink, release, free. Attached: under
+  the group's lifecycle mutex, park; under `d->lock`, quarantine and unpublish
+  the link; unpark. Then the path-release retry as today (the poller runs
+  again, the link is unreachable). Under `sn_groups_lock`, decrement
+  `attached`; at zero mark the group DYING and unlink it. The last detacher
+  then runs `ib_unregister_device`, `kthread_stop`, `faux_device_destroy` and
+  puts the group kref; its release calls `ib_dealloc_device`. Every detacher
+  and rendezvous holds a group reference.
+- **Shutdown** of any member, under the lifecycle mutex: once per group, stop
+  the poller and every link's rings with today's bounded retry. Later removes
+  find the poller gone and skip parking.
+- **Unload**: set unloading, `cancel_delayed_work_sync(rendezvous)`, unregister
+  the service driver (detaching every link), destroy the workqueue,
+  `WARN_ON(!list_empty(groups))`.
 
-Each NHI needs a separate DMA mapping (unless the actual DMA device is shared).
-Use independent CPU-page scatterlists and lookup cursors; never overwrite one
-controller's mapped SG entries with another controller's mapping. Keep device
-references for the full mapping lifetime. The IOMMU remains enabled.
+## Striping stages (after recovery)
 
-A DMA-BUF secondary import snapshots referenced DMA device and incarnation
-under `d->lock`, reserves its quota, drops that lock for exporter operations,
-then revalidates link membership/incarnation before publishing. Detach sweeps
-published mappings only; an unpublished import must independently notice
-removal and release itself. A reused slot must not inherit an old attachment.
-Do not hold a group lifecycle mutex or groups-list mutex across exporter waits.
+Requirements carried from round 3, to be designed in detail at stage 4:
+- Plans in the descriptor, READY framed mask, one inbound burst per link data
+  ring, initial windows. Masks are honoured by sending framed, through
+  `sn_mr_copy` when the source has no CPU pointer (iomem). Every operation is
+  then failover-able.
+- Any link failure during a cross-link operation supersedes the **whole
+  attempt** (no per-segment repair). Data segments already posted on
+  surviving links finish posting; the new attempt plans around rings still
+  busy with them (masked framed).
+- Per-TX-ring arbitration between an SQ segment and a READ response on the
+  same link.
+- Gate: one-poller CPU (ms/GiB with and without spin) for three rings, compared
+  against two independent devices striped by the application. A one-poller
+  group may lose that comparison, in which case grouping buys recovery only.
 
-**Flush invariant:** stop/join every affected DMA ring **before publishing its
-error or flush CQE**, not merely before unlocking or dropping the final MR
-reference. CQ polling uses its own lock; a caller may reuse a still-registered
-buffer immediately upon observing a completion. Keeping pages pinned or holding
-`d->lock` does not protect that reuse. If quiescence is deferred, defer the CQEs
-as well as retaining DMA ownership. Apply to ERR, RESET, destroy,
-disassociation and link loss. The current `sn_flush_qp()` publishes CQEs before
-`sn_engine_reset()` aborts DMA; correcting that inherited seam is a prerequisite
-for grouping, and is **not** part of the independent batching change.
-Quiescing is not permission to restart; touched secondary data rings stay
-quarantined. The existing engine's no-op abort cannot prove this. Include an
-asynchronous-DMA test that reuses the buffer on the first visible flush CQE.
+## Tests
 
-## Lifecycle ownership
+**Offline.** The link state machine (association, quarantine, `SN_LINK_DOWN`,
+failover) lives in `protocol.c`, so the harness runs production code. The
+harness gains per-link control queues and data in-flight queues, a
+seeded scheduler that interleaves links while keeping each link FIFO, and
+quarantine that discards a link's queued frames at the stopping end. For a
+small reference workload of each operation type, inject a link failure after
+every frame, on each link, with each detection order (sender first, receiver
+first, both). Check byte-exact placement, exactly one CQE per side, no write
+after its CQE, and that the QP survives while a link is up. Plus the
+single-link cases: either side's peer incarnation changing, stale and
+retransmitted `SN_LINK_DOWN`, the asymmetric accept window, LINK frames not
+being activity.
 
-Use one referenced group-wide lifecycle transition owner shared by member
-shutdown, both removes and attach publication. Other callbacks wait on an
-explicit completion or observe a fully quiesced state; none can independently
-stop/free the same task or ring. Never wait while holding `d->lock` or the
-short global groups-list mutex. Document a lock order before implementation.
+**Kernel.** lockdep and KASAN for attach, detach, concurrent detach, shutdown,
+unload and parking.
 
-Poller parking is cooperative: check `kthread_should_park()` and call
-`kthread_parkme()` at a point outside `d->lock`, after every outside-lock
-pending/reap/rearm traversal ends. Include park in the sleep predicate and
-wake it explicitly. After acknowledgement the poller holds no transient link
-pointer. Safe traversal requires this protocol; `sn_ring_pending()` actually
-reaps descriptors and is not just a harmless hint.
+**Hardware, every stage:** byte-exact gates on both cables, latency against
+the matched-boot baseline, SEND/WRITE ×5 with spread, 5/20 MiB exchanges (mean,
+p99, p99.9, max), perftest, and the round-11/13 fault suites (`zc_send_fault`,
+`zc_read_fault`, `ack_drop`). Recovery, with someone at the machines (each a
+stop-and-ask gate): pull and re-plug each cable idle, mid 20 MiB exchanges and
+mid `write`; pull both and re-plug both; unbind one service with its cable in.
 
-Secondary detach:
+## Wire v4 (stage 3)
 
-1. Claim lifecycle ownership; under `d->lock` mark REMOVING, invalidate
-   association and stop admission. If an operation uses it, quiesce the DMA
-   ownership of that operation before releasing flush references.
-2. Park/acknowledge the poller, unpublish the link, synchronously stop its local
-   DMA and join callbacks. Hold a private reference to stopped resources.
-3. Resume healthy S promptly and complete/release the **short group lifecycle
-   transition**. Transfer the detached link and its referenced group/service,
-   stopped rings, buffers, HopIDs and mappings to separate cleanup ownership.
-   Retry nonblocking exact-path release there: EAGAIN retains those resources,
-   but holds neither the group transition nor its completion pending. Parent
-   removal/shutdown can independently quiesce remaining members without waiting
-   for detached cleanup; preserve the existing bounded shutdown rule. Unload
-   joins retained cleanup before freeing its module code. Never free retained
-   resources on an unexpected error.
-4. After path ownership release, unmap/free the detached resources and drop
-   cleanup's references. Imports finishing in parallel must fail incarnation
-   revalidation. Define the exact reference and wait graph in the lifetime
-   model before implementing this ownership transfer.
+`SN_VERSION` 4; a v3 peer is refused at its first frame.
 
-Parent removal unregisters the IB device, quiesces every member and leaves
-remaining services **inert** until explicit reprobe/reload. No promotion work
-is queued. Module unload first blocks new attachment, then unregisters member
-services. Shutdown from any member claims the same transition owner and
-quiesces the whole group once. Keep the current suspend rejection.
+| Frame | Fields and validation |
+|---|---|
+| `SN_LINK_HELLO` 20 | `sequence`/`ack_sequence`: token (nonzero); `src_epoch`: `N` (nonzero); `dst_epoch`: echoed `P`; `total`: caps ⊆ known; QP fields, offset, length, address, rkey, status zero. Valid on any link |
+| `SN_LINK_DOWN` 21 | `src_epoch`/`dst_epoch`: the dead pairing (both nonzero); `sequence`/`ack_sequence`: token; `status`: 0 notice, 1 ACK. Accepted on a link that accepts |
+| Requests (descriptors, staged fragments, stripes, `SN_READ`, `SN_ZC_READ`, `SN_READ_PROBE`) | `ack_sequence`: attempt (≥ 1); frames of a superseded attempt are dropped |
+| Zero-copy descriptors, `SN_READ`, `SN_ZC_READ` with attempt > 1 | `length` 8, payload = the receiver-side nonce of the dead link. Staged data fragments do not carry it: they assemble in a kernel buffer, never by DMA into user memory, so a late fragment of the old attempt is simply dropped |
+| READY, RNR, STAGED | `ack_sequence` already names the operation; the attempt moves to `offset` (zero in these today) |
 
-Losing a secondary while idle permits later S-only operations if S and its
-rings were not reset. An in-flight multirail operation fails rather than
-silently completing partial placement. The remote host may learn failure via
-its bounded watchdog, not necessarily an immediate peer error notification.
+## Stages
 
-## Latency, throughput and tail gates
-
-Do not keep an otherwise unused secondary warm merely because S carries small
-operations. Track secondary activity separately; measure the cold first bulk
-transfer rather than paying unconditional secondary keepalives during decode.
-S retains its proven keepalive policy.
-
-For each implemented checkpoint:
-
-- Byte-exact SEND smoke and `write 200`; include SEND/WRITE_IMM and READ recovery.
-- Ping 256 B and 10 KiB exchange, gap 0/200 us/long idle: committed independent
-  baseline vs grouped rails=1 vs grouped rails=2. If mode is load-time-only,
-  use matched boots; **do not unsafe-reload the NHI stack** for a same-boot arm.
-- Bulk SEND at least five runs per arm, report run count and range; WRITE too.
-- 5/20 MiB bidirectional exchange: elapsed verified bytes/time, average,
-  p50/p99/p99.9/max and per-segment stalls/progress timestamps, across multiple
-  boots. Median-derived bandwidth alone cannot pass a stage.
-- gufo TP2 prefill/decode and identical output, with the same binary/model and
-  workload. F1-only can remain the useful checkpoint if D1 hurts tails.
-
-The withheld-final-frame stall may gain a second opportunity with D1; its
-probability/correlation must be measured, not assumed independent or unchanged.
-If any host wedges or needs physical recovery, stop and ask; do not retry a
-reload. Cable-pull validation requires an operator and remains a separate gate.
-
-## Required adversarial tests
-
-Use production codec/engine helpers, independent per-link packet queues and
-explicit asynchronous DMA ownership; do not claim a handwritten model proves
-an unconnected implementation. Mutation runs count only if the mutant compiles
-and then fails the intended assertion.
-
-- Delayed HELLO/ACK on both links, mismatched enumeration, stale epochs and no
-  timeout rotation; other-link ACKs cannot establish S.
-- Refusal -> association improves -> duplicate old descriptor -> replacement,
-  with stale/delayed READY and both `zc_send_fault` modes.
-- Every order of D0/D1/F0/F1 completion; partial posts, full rings, repeated
-  descriptors and probes; exactly-once aggregate completion and MR retention.
-- Unilateral secondary unbind/rebind must stay quarantined; fresh association
-  never alone clears E2E quarantine. Hardware recovery requires real testing.
-- Park acknowledgement, concurrent member shutdown/remove, imports finishing
-  after detach, and deregistration racing flush vs callback joins. Use real
-  kernel lockdep/KASAN tests for lifecycle claims, not source grep or the old
-  engine harness's no-op abort.
-
-## Remaining design gates
-
-Follow-up reviewers accepted the original repairs at **contract level** and
-permitted the separate batching checkpoint to proceed. They also found the
-whole-burst-preposting deadlock, the need for an explicit STAGED/REPLAN chain,
-CQE publication before DMA quiescence, and cleanup ownership blocking bounded
-shutdown. Those are corrected above but not yet validated by executable models
-or a further review. The performance reviewer found a test-helper bug on a
-second completion cycle; it was fixed and repeated TX/RX rollover/refill and
-CPU-sync assertions added. Neither code reviewer found a batching production
-bug. The simplified S rule, sticky refusal and lifetime contracts remain
-proposed repairs, not proven implementations. Full wire layouts for shared host-instance discovery and link-incarnation
-challenges, logical GID derivation, group lock ordering, and executable
-lifetime/selection models remain to be specified before grouping implementation. One-poller feasibility and D1 tail
-acceptance remain experimental. Automatic promotion/failover/rejoin are deferred,
-not silently promised by the initial bandwidth feature.
+1. **Done.** Batching; DMA stopped before flush CQEs; `sn_link` extraction.
+2. **Stage 3, recovery:** wire v4 above, link state machine and quarantine,
+   whole-attempt failover, instance tokens and rendezvous, faux parent and
+   provider identity, group lifecycle, per-link control queues, harness
+   extension. `rail_group=0` stays the default until the hardware recovery
+   gates pass.
+3. **Stage 4, three-ring striping** (second cable framed), gated on poller CPU.
+4. **Stage 5, four rings** (data on the second cable, per-NHI mappings), gated
+   the same way.
+5. Defaults, tuning, gufo TP2.

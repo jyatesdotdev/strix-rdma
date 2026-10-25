@@ -1,6 +1,30 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-10-25 — rail groups: recovery required; design v4; stage 2 on hardware
+- **Owner requirement:** pulling either cable must not error the QP; re-plug
+  rejoins automatically. Design v2's deferred recovery was rejected.
+- **DMA before CQEs** (`b51fc2f`): a flush stopped data-ring DMA only after
+  publishing error CQEs, so an application could reuse a buffer a posted RX
+  descriptor still pointed into. Not seen on hardware; found in review.
+- **`struct sn_link`** (`f6fa9df`): per-cable rings, slots, HopIDs and path
+  state moved out of `sn_device`; one link per device for now. Both, on
+  hardware (fresh boots, loaded build IDs checked): every gate on both cables,
+  GPU, perftest, forced READ/READY/ACK recovery; SEND ×5 1,936–1,940, WRITE ×5
+  1,871–1,907 MiB/s per direction; no kernel messages. The core-contract test
+  (needs a prepared kernel tree) had two patterns stale since 7.2; fixed.
+- **Design v3 reviewed by three fresh Opus reviewers** (`7e409141`): protocol
+  and lifecycle UNSOUND, simplicity NEEDS CHANGES. A link could stay
+  half-open forever after a one-sided restart; the automatic in-place restart
+  was the operation that once wedged a router; silence detection (1 s) was
+  slower than the QP's retry budget (~0.54 s); concurrent detach and
+  rendezvous had use-after-free paths. **Design v4** (`docs/RAIL_GROUP.md`)
+  adopts every fix: no in-place restart (a failed link is quarantined until
+  its cable is re-plugged), whole-attempt failover first and striping later,
+  nonce changes quarantine, retransmits alternate across links, per-group
+  lifecycle mutex. Three design-review rounds is the default cap; v4's proof
+  is executable tests and per-stage code review.
+
 ## 2026-10-24 — rail-group design challenged; data-ring batching prerequisite
 - Committed the tested wire-v3 work in four commits through `4b61382`; not
   pushed. Two cables still appear as independent verbs devices.
