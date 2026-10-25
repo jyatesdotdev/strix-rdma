@@ -154,7 +154,15 @@ static void mutex_unlock(int *p) { assert(*p); *p = 0; }
 static unsigned unpins, completions, events, scheduled;
 static void ib_umem_release(struct fake_umem *p) { assert(p); unpins++; }
 static void sn_schedule(struct sn_device *d) { assert(!d->lock); scheduled++; }
-static void sn_engine_reset(struct sn_qp *q) { (void)q; }
+/* The engine reset is where the data rings are stopped and joined. Record how
+ * many CQEs were already visible then: a flush must publish none before it. */
+static unsigned resets, cqes_before_reset;
+static void sn_engine_reset(struct sn_qp *q)
+{
+	resets++;
+	cqes_before_reset = sn_cq(q->ib.send_cq)->count +
+		(q->ib.recv_cq != q->ib.send_cq ? sn_cq(q->ib.recv_cq)->count : 0);
+}
 static void sn_stall_snapshot(struct sn_device *d, struct sn_qp *q, int status) { (void)d; (void)q; (void)status; }
 static u64 ktime_get_ns(void) { return 100; }
 #include "native-objects.inc"
@@ -180,6 +188,7 @@ static void setup(void)
 	mr->umem = calloc(1, sizeof(*mr->umem)); assert(mr->umem);
 	list_add_tail(&mr->entry, &d.mrs); d.mr_count = 1; d.pinned = mr->pinned;
 	unpins = completions = events = scheduled = 0;
+	resets = cqes_before_reset = 0;
 }
 static void cleanup(void)
 {
@@ -209,11 +218,13 @@ static void post_and_lifetime(void)
 	assert(qp.rq_count == 1 && mr->users == 2);
 	mutex_lock(&d.lock); sn_qp_error(&qp, IB_WC_GENERAL_ERR); mutex_unlock(&d.lock);
 	assert(!mr->users && !qp.sq_count && !qp.rq_count && events == 1);
+	/* DMA quiesced before the first (error) CQE became pollable. */
+	assert(resets == 1 && !cqes_before_reset && cq.count == 2);
 	assert(sn_poll_cq(&cq.ib, 8, wc) == 2);
 	assert(wc[0].wr_id == 1 && wc[0].status == IB_WC_GENERAL_ERR); /* unsignaled error is visible */
 	assert(wc[1].wr_id == 101 && wc[1].status == IB_WC_WR_FLUSH_ERR);
 	cleanup();
-	puts("ok 1 - real post prefix, SGE rejection, EBUSY until error flush, unsignaled error CQE");
+	puts("ok 1 - real post prefix, SGE rejection, EBUSY until error flush, unsignaled error CQE, DMA stopped before any flush CQE");
 }
 static void keys_and_sizes(void)
 {

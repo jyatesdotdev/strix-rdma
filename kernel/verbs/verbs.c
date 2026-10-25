@@ -76,6 +76,11 @@ static void sn_flush_qp(struct sn_qp *q, enum ib_wc_status status, bool notify)
 	lockdep_assert_held(&d->lock);
 	q->attr.qp_state = IB_QPS_ERR;
 	q->bound = false;
+	/* Stop the data rings (sn_data_abort joins their callbacks) before any
+	 * completion is published. poll_cq takes only the CQ lock, so the caller
+	 * may reuse a buffer the instant it sees its flush CQE; a data RX
+	 * descriptor still posted into that buffer must not outlive the CQE. */
+	sn_engine_reset(q);
 	while (q->sq_count) {
 		struct sn_wqe *w = &q->sq[q->sq_head];
 		sn_complete(q, w, false, first ? status : IB_WC_WR_FLUSH_ERR, 0);
@@ -89,7 +94,6 @@ static void sn_flush_qp(struct sn_qp *q, enum ib_wc_status status, bool notify)
 		sn_mr_put(w->mr); w->mr = NULL;
 		q->rq_head = (q->rq_head + 1) % SN_QUEUE_DEPTH; q->rq_count--;
 	}
-	sn_engine_reset(q);
 	if (changed && notify && !q->destroying && q->ib.event_handler) {
 		event.element.qp = &q->ib;
 		q->ib.event_handler(&event, q->ib.qp_context);
