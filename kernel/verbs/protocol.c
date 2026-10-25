@@ -44,6 +44,57 @@ void sn_control_clear(struct sn_device *d)
 			d->links[i]->control_count = 0;
 }
 static void sn_session_reset(struct sn_device *d);
+/* Restart the active SQ operation as a new attempt, from scratch, on another
+ * link (whole-attempt failover). Its old link's rings are already stopped, so
+ * nothing more of the old attempt goes out or lands. The new attempt names
+ * the dead link by the receiver's nonce, so a receiver still holding it
+ * quarantines it before taking the new attempt. A known down is not a retry. */
+static void sn_attempt_restart(struct sn_qp *q, struct sn_link *dead)
+{
+	if (q->attempt >= SN_ATTEMPT_MAX) {
+		sn_qp_error(q, IB_WC_RETRY_EXC_ERR);
+		return;
+	}
+	q->attempt++;
+	q->dead_nonce = dead->peer_nonce;
+	q->tx_link = NULL;			/* re-picked from the up links */
+	q->zc_state = SN_ZC_NONE; q->zc_offset = 0;
+	q->outgoing_sent = false; q->outgoing_offset = 0; q->rnr_wait = false;
+	q->stripe_offset = q->stripe_point;
+	q->zc_send_fault = 0; q->zc_ready_held = false; q->send_staged = false;
+	q->retries = q->rnr_retries = 0;
+	q->deadline = 0;
+	q->zc_tx_moved_ns = 0; q->zc_tx_stall_noted = false;
+	if (q->zc_read_armed && q->zc_link == dead) {
+		/* Our READ's landing died with its ring: re-armed on the new link. */
+		q->zc_expect = false; q->zc_read_armed = false;
+		q->zc_mr = NULL; q->zc_address = 0; q->zc_link = NULL;
+	}
+	q->zc_read_staged = false; q->zc_read_reply_ready = false; q->zc_read_fault = false;
+	memset(&q->read_receive, 0, sizeof(q->read_receive));
+	q->read_receive.expected = q->next_sequence;
+}
+/* Everything bound to a link that just died. */
+static void sn_link_failover(struct sn_device *d, struct sn_link *l)
+{
+	struct sn_qp *q = d->qp;
+
+	if (!q)
+		return;
+	if (q->active && q->sq_count && q->tx_link == l)
+		sn_attempt_restart(q, l);
+	if (q->zc_link == l) {
+		/* An inbound landing on the dead link can never fill: its ring is
+		 * stopped. The sender restarts the operation as a new attempt. */
+		if (q->zc_expect && !q->zc_read_armed) {
+			q->zc_expect = false; q->zc_mr = NULL; q->zc_address = 0;
+		}
+		q->zc_link = NULL;
+	}
+	/* A READ response on it waits for the requester's next attempt. */
+	if (q->resp_link == l) q->resp_link = NULL;
+	if (q->in_link == l) q->in_link = NULL;
+}
 /* Stop using a link for good (until its service is re-probed). Its rings are
  * stopped first, so nothing more of this incarnation lands anywhere. */
 static void sn_link_quarantine(struct sn_device *d, struct sn_link *l)
@@ -56,11 +107,50 @@ static void sn_link_quarantine(struct sn_device *d, struct sn_link *l)
 	l->lstate = SN_LS_QUARANTINED;
 	l->control_count = 0;
 	d->link_quarantines++;
+	/* Tell the peer on every surviving link, until it acknowledges. */
+	l->down_n = l->nonce; l->down_p = l->peer_nonce;
+	l->down_pending = l->peer_nonce != 0;
+	l->next_down = 0;
+	sn_link_failover(d, l);
 	for (i = 0; i < SN_MAX_LINKS; i++)
 		if (sn_link_accepts(d->links[i]))
 			return;
 	/* No link left: the session ends (requirement 4). */
 	sn_session_reset(d);
+}
+/* SN_LINK_DOWN on a link that accepts: a notice naming one of our pairings
+ * (in the sender's terms: its N, its P), or the acknowledgement of ours. */
+static void sn_link_receive_down(struct sn_device *d, struct sn_link *m,
+				 const struct sn_header *h)
+{
+	struct sn_header r;
+	unsigned int i;
+
+	if (!sn_link_accepts(m) ||
+	    h->sequence != d->peer_token_hi || h->ack_sequence != d->peer_token_lo)
+		return;
+	if (h->status == SN_LINK_ACKED) {
+		for (i = 0; i < SN_MAX_LINKS; i++) {
+			struct sn_link *x = d->links[i];
+
+			if (x && x->down_pending && x->down_n == h->src_epoch &&
+			    x->down_p == h->dst_epoch)
+				x->down_pending = false;
+		}
+		return;
+	}
+	for (i = 0; i < SN_MAX_LINKS; i++) {
+		struct sn_link *x = d->links[i];
+
+		if (x && x != m && x->nonce == h->dst_epoch && x->peer_nonce == h->src_epoch)
+			sn_link_quarantine(d, x);
+	}
+	/* Acknowledge, whether or not it named a current pairing: a stale
+	 * notice must stop being resent too. */
+	r = *h;
+	r.status = SN_LINK_ACKED;
+	r.sequence = d->token_hi; r.ack_sequence = d->token_lo;
+	sn_link_send(m, &r, NULL, true);
 }
 static void sn_link_receive_hello(struct sn_device *d, struct sn_link *l,
 				  const struct sn_header *h)
@@ -99,9 +189,23 @@ static void sn_link_receive_hello(struct sn_device *d, struct sn_link *l,
 static void sn_link_progress(struct sn_device *d, struct sn_link *l, u64 now)
 {
 	struct sn_header h = {0};
+	unsigned int i;
 
 	if (l->lstate == SN_LS_QUARANTINED || !sn_link_local_ready(l))
 		return;
+	/* Silence: no frame of this pairing for SN_LINK_SILENCE_NS of local
+	 * running time. Never the last up link: the QP's own retry budget
+	 * handles a dead last link, and one local stall must not take every
+	 * link down at once. */
+	if (sn_link_up(l) && now - l->last_rx_ns >= SN_LINK_SILENCE_NS) {
+		for (i = 0; i < SN_MAX_LINKS; i++) {
+			if (d->links[i] != l && sn_link_up(d->links[i])) {
+				d->link_silences++;
+				sn_link_quarantine(d, l);
+				return;
+			}
+		}
+	}
 	if (!l->hello_due && now < l->next_link_hello)
 		return;
 	h.opcode = SN_LINK_HELLO;
@@ -663,6 +767,19 @@ static void sn_read_response_rearm(struct sn_device *d, struct sn_qp *q,
 	 *  - Ring drained: the frames were delivered and the READ_ACK was lost, so the
 	 *    requester is waiting for data that will never arrive. Re-burst from zero.
 	 */
+	/* A superseding attempt whose predecessor's response link died (v4):
+	 * nothing of the old burst can still go out, so answer the new one. */
+	if (h->ack_sequence > q->read_request.ack_sequence && !sn_link_accepts(q->resp_link)) {
+		q->read_request.ack_sequence = h->ack_sequence;
+		q->read_request.opcode = SN_ZC_READ;
+		q->response_fallback = false;
+		q->resp_link = q->in_link;
+		q->response_active = true; q->response_sent = false;
+		q->response_offset = q->response_retries = 0;
+		q->response_deadline = ktime_get_ns() + 30000000000ULL;
+		d->zc_read_rearm++;
+		return;
+	}
 	if (!q->response_active || (q->response_sent && sn_data_tx_drained(q->resp_link))) {
 		d->zc_read_rearm++;
 		q->resp_link = q->in_link;	/* reply on the link the request arrived on */
@@ -713,8 +830,24 @@ static void sn_receive_zc(struct sn_qp *q, const struct sn_header *h)
 		return;
 	}
 	if (q->receive.active && h->ack_sequence != q->receive.operation.ack_sequence) {
-		/* Another attempt of the active operation: stale (v4). */
-		return;
+		if (h->ack_sequence < q->receive.operation.ack_sequence)
+			return;		/* an earlier attempt: stale (v4) */
+		/* A superseding attempt. Its predecessor's landing died with its
+		 * link (quarantined above); one still live would be a sender that
+		 * abandoned an attempt on a working link -- a violation. */
+		if (q->zc_expect && !q->zc_read_armed) {
+			sn_ack(q, SN_ACK, h->sequence, SN_PROTOCOL, h->ack_sequence);
+			sn_qp_error(q, IB_WC_REM_INV_REQ_ERR); return;
+		}
+		if (q->receive.operation.opcode == SN_ZC_WRITE ||
+		    q->receive.operation.opcode == SN_ZC_WRITE_IMM) {
+			sn_mr_put(q->remote_mr); q->remote_mr = NULL;
+		}
+		q->receive.active = 0; q->receive.received = 0;
+		q->rx_stripe_point = q->rx_stripe_received = 0;
+		q->rx_stripe_mr = NULL; q->rx_zc_landed = false; q->zc_link = NULL;
+		d->attempts_superseded++;
+		/* ... and accepted below as a fresh one. */
 	}
 	if (q->receive.active) {
 		/* Duplicate descriptor for the receive in progress: the sender's
@@ -1001,11 +1134,28 @@ static void sn_receive_request(struct sn_qp *q, const struct sn_header *h, const
 {
 	enum sn_fragment_result result;
 
-	/* A fragment of another attempt of the operation being assembled is
-	 * stale (v4): it must not append to this attempt's bytes. */
+	/* A fragment of an earlier attempt of the operation being assembled is
+	 * stale (v4): it must not append to this attempt's bytes. A later
+	 * attempt restarts the assembly: staged bytes collect in a kernel buffer,
+	 * never by DMA into user memory, so nothing of the old one can land. A
+	 * zero-copy predecessor's landing died with its link. */
 	if (q->receive.active && h->sequence == q->receive.operation.sequence &&
-	    h->ack_sequence != q->receive.operation.ack_sequence)
-		return;
+	    h->ack_sequence != q->receive.operation.ack_sequence) {
+		if (h->ack_sequence < q->receive.operation.ack_sequence)
+			return;
+		if (q->zc_expect && !q->zc_read_armed) {
+			sn_ack(q, SN_ACK, h->sequence, SN_PROTOCOL, h->ack_sequence);
+			sn_qp_error(q, IB_WC_REM_INV_REQ_ERR); return;
+		}
+		if (q->receive.operation.opcode == SN_ZC_WRITE ||
+		    q->receive.operation.opcode == SN_ZC_WRITE_IMM) {
+			sn_mr_put(q->remote_mr); q->remote_mr = NULL;
+		}
+		q->receive.active = 0; q->receive.received = 0;
+		q->rx_stripe_point = q->rx_stripe_received = 0;
+		q->rx_stripe_mr = NULL; q->rx_zc_landed = false; q->zc_link = NULL;
+		sn_dev(q->ib.device)->attempts_superseded++;
+	}
 	result = sn_fragment(&q->receive, h);
 
 	if (h->opcode == SN_READ && result == SN_FRAGMENT_DROP)
@@ -1015,6 +1165,24 @@ static void sn_receive_request(struct sn_qp *q, const struct sn_header *h, const
 
 	if (result == SN_FRAGMENT_REPLAY) {
 		if (h->opcode == SN_READ && q->receive.replay_status == SN_OK) {
+			if (h->ack_sequence > q->read_request.ack_sequence &&
+			    !sn_link_accepts(q->resp_link)) {
+				/* A superseding staged READ after its predecessor's
+				 * response link died: serve it on the new link, from
+				 * the start (v4). A zero-copy response turns staged at
+				 * once: its stopped ring holds nothing more. */
+				struct sn_device *d = sn_dev(q->ib.device);
+
+				q->read_request.ack_sequence = h->ack_sequence;
+				q->resp_link = q->in_link;
+				if (q->read_request.opcode == SN_ZC_READ &&
+				    sn_response_to_staged(d, q)) {
+					sn_qp_error(q, IB_WC_GENERAL_ERR); return;
+				}
+				q->response_active = true; q->response_sent = false;
+				q->response_offset = 0;
+				return;
+			}
 			if (q->read_request.opcode == SN_ZC_READ) {
 				/* The requester abandoned the zero-copy reply and fell back to a
 				 * staged SN_READ for the same operation. The response block
@@ -1122,7 +1290,7 @@ void sn_engine_receive(struct sn_device *d, struct sn_link *l, const void *frame
 	}
 	switch (h.opcode) {
 	case SN_LINK_HELLO: sn_link_receive_hello(d, l, &h); return;
-	case SN_LINK_DOWN: return;	/* rail groups: next step */
+	case SN_LINK_DOWN: sn_link_receive_down(d, l, &h); return;
 	}
 	/* Everything else needs a link that has recorded the peer's incarnation;
 	 * frames of any other incarnation never get this far. */
@@ -1145,6 +1313,24 @@ void sn_engine_receive(struct sn_device *d, struct sn_link *l, const void *frame
 	case SN_ZC_SEND: case SN_ZC_WRITE: case SN_ZC_WRITE_IMM: case SN_ZC_READ:
 	case SN_STRIPE: case SN_READ_PROBE:
 		q->in_link = l;
+	}
+	/* A superseding attempt names the link its predecessor died on, by our
+	 * nonce for it. The sender's word is authoritative: quarantine it here
+	 * first, so a landing on it can never fill after the new attempt is
+	 * accepted (whatever order the two links delivered in). */
+	if (h.length == SN_DEAD_NONCE_BYTES && h.ack_sequence > 1 &&
+	    (h.opcode == SN_ZC_SEND || h.opcode == SN_ZC_WRITE || h.opcode == SN_ZC_WRITE_IMM ||
+	     h.opcode == SN_ZC_READ || h.opcode == SN_READ)) {
+		u64 dead = sn_get64((const sn_u8 *)frame + SN_HEADER);
+		unsigned int i;
+
+		for (i = 0; i < SN_MAX_LINKS; i++) {
+			struct sn_link *x = d->links[i];
+
+			if (x && x != l && x->nonce == dead)
+				sn_link_quarantine(d, x);
+		}
+		if (!q->bound) return;	/* that was the session's last other link */
 	}
 	/* Real traffic keeps the keepalive window open; the peer's keepalives
 	 * (SN_CREDIT) must not, or two idle hosts would keep each other warm. */
@@ -1182,6 +1368,16 @@ static int sn_fragments_send(struct sn_link *l, struct sn_header *h, const u8 *d
 /* The zero-copy burst descriptor for an SQ SEND or WRITE. A ZC SEND lands in a
  * buffer the peer posted, so it names no remote MR; a ZC WRITE keeps address and
  * rkey so the responder places the header-less payload in the requester's MR. */
+/* A superseding attempt's descriptor or READ request names the dead link by
+ * the receiver's nonce for it: an 8-byte payload (v4). */
+static const void *sn_dead_payload(struct sn_qp *q, struct sn_header *h, u8 *buf)
+{
+	if (q->attempt <= 1 || !q->dead_nonce)
+		return NULL;
+	sn_put64(buf, q->dead_nonce);
+	h->length = SN_DEAD_NONCE_BYTES;
+	return buf;
+}
 static struct sn_header sn_zc_descriptor(struct sn_qp *q, const struct sn_wqe *w)
 {
 	struct sn_header h = sn_out_header(q, w->opcode == SN_WRITE ? SN_ZC_WRITE :
@@ -1199,12 +1395,38 @@ void sn_engine_progress(struct sn_device *d)
 	struct sn_header h;
 	struct sn_wqe *w;
 	u64 now = ktime_get_ns();
+	u8 dead[SN_DEAD_NONCE_BYTES];
+	const void *dead_payload;
 	unsigned int i;
 	int ret;
 
 	/* Per link: its incarnation handshake, then its control queue. Handshake
 	 * control (HELLO_ACK/BIND) must drain before full readiness; data ACKs
 	 * that cannot send yet stay queued. */
+	/* A long gap between passes (a local stall) is no evidence of a silent
+	 * peer: restart every link's silence measurement. */
+	if (d->last_engine_ns && now - d->last_engine_ns >= SN_PASS_GAP_NS)
+		for (i = 0; i < SN_MAX_LINKS; i++)
+			if (d->links[i]) d->links[i]->last_rx_ns = now;
+	d->last_engine_ns = now;
+	/* Notices of our quarantined links, on every up link, until acknowledged. */
+	for (i = 0; i < SN_MAX_LINKS; i++) {
+		struct sn_link *x = d->links[i];
+		unsigned int j;
+
+		if (!x || !x->down_pending || now < x->next_down) continue;
+		for (j = 0; j < SN_MAX_LINKS; j++) {
+			struct sn_header n = {0};
+
+			if (!sn_link_up(d->links[j])) continue;
+			n.opcode = SN_LINK_DOWN;
+			n.sequence = d->token_hi; n.ack_sequence = d->token_lo;
+			n.src_epoch = x->down_n; n.dst_epoch = x->down_p;
+			n.status = SN_LINK_NOTICE;
+			sn_link_send(d->links[j], &n, NULL, true);
+		}
+		x->next_down = now + SN_LINK_HELLO_NS;
+	}
 	for (i = 0; i < SN_MAX_LINKS; i++) {
 		struct sn_link *l = d->links[i];
 
@@ -1281,7 +1503,8 @@ void sn_engine_progress(struct sn_device *d)
 		q->zc_held = false;
 		sn_receive_zc(q, &h);
 	}
-	if (q->response_active) {
+	/* A response whose link died waits for the requester's next attempt. */
+	if (q->response_active && sn_link_up(q->resp_link)) {
 		if (q->response_fallback) {
 			/* The requester keeps its landing zone armed until every byte of
 			 * the zero-copy reply has landed, because the only other way to
@@ -1367,6 +1590,11 @@ void sn_engine_progress(struct sn_device *d)
 	}
 	if (!q->sq_count) return;
 	w = &q->sq[q->sq_head];
+	/* A restarted attempt (its link died) takes the first up link. */
+	if (q->active && !q->tx_link) {
+		q->tx_link = sn_preferred_link(d);
+		if (!q->tx_link) goto watchdog;
+	}
 	if (!q->active) {
 		if (q->next_sequence == U64_MAX) { sn_qp_error(q, IB_WC_GENERAL_ERR); return; }
 		/* v4: the attempt's frames, burst and landing all use one link. */
@@ -1438,12 +1666,14 @@ void sn_engine_progress(struct sn_device *d)
 			 * the peer never counts fails with RETRY_EXC rather than re-bursting
 			 * into a landing zone that would need a ring restart. */
 			struct sn_header p = sn_zc_descriptor(q, w);
+			u8 dead[SN_DEAD_NONCE_BYTES];
+			const void *dp = sn_dead_payload(q, &p, dead);
 
 			sn_stall_snapshot(d, q, SN_SNAP_TIMEOUT);
 			if (!sn_retry_take(&q->retries, q->attr.retry_cnt)) {
 				sn_qp_error(q, IB_WC_RETRY_EXC_ERR); return;
 			}
-			ret = sn_link_send(q->tx_link, &p, NULL, false);
+			ret = sn_link_send(q->tx_link, &p, dp, false);
 			if (ret && ret != -EAGAIN) { sn_qp_error(q, IB_WC_GENERAL_ERR); return; }
 			d->zc_retries++; d->zc_ack_probe++;
 			q->deadline = now + sn_ack_timeout_ns(q->attr.timeout);
@@ -1489,6 +1719,7 @@ void sn_engine_progress(struct sn_device *d)
 	h = sn_out_header(q, w->opcode);
 	h.sequence = q->next_sequence; h.total = w->length;
 	h.ack_sequence = q->attempt;
+	dead_payload = NULL;
 	h.address = w->remote_address; h.rkey = w->rkey; h.imm = w->imm;
 	if (q->zc_op && !(w->opcode == SN_READ && q->zc_read_staged) &&
 	    !(w->opcode == SN_SEND && q->send_staged)) {
@@ -1523,7 +1754,8 @@ void sn_engine_progress(struct sn_device *d)
 				/* The descriptor names the responder's source MR; the reply
 				 * itself is header-less payload on the data ring. */
 				h.opcode = SN_ZC_READ;
-				ret = sn_link_send(q->tx_link, &h, NULL, false);
+				dead_payload = sn_dead_payload(q, &h, dead);
+				ret = sn_link_send(q->tx_link, &h, dead_payload, false);
 				if (!ret) {
 					q->outgoing_sent = true;
 					q->deadline = ktime_get_ns() + sn_ack_timeout_ns(q->attr.timeout);
@@ -1531,7 +1763,8 @@ void sn_engine_progress(struct sn_device *d)
 				break;
 			}
 			h = sn_zc_descriptor(q, w);
-			ret = sn_link_send(q->tx_link, &h, NULL, false);
+			dead_payload = sn_dead_payload(q, &h, dead);
+			ret = sn_link_send(q->tx_link, &h, dead_payload, false);
 			if (!ret) {
 				q->zc_state = SN_ZC_WAIT; q->zc_offset = 0;
 				q->deadline = ktime_get_ns() + sn_ack_timeout_ns(q->attr.timeout);
@@ -1581,8 +1814,12 @@ void sn_engine_progress(struct sn_device *d)
 		if (ret && ret != -EAGAIN) sn_qp_error(q, IB_WC_GENERAL_ERR);
 		goto watchdog;
 	}
-	if (w->opcode == SN_READ) ret = sn_link_send(q->tx_link, &h, NULL, false);
-	else ret = sn_fragments_send(q->tx_link, &h, q->outgoing, &q->outgoing_offset, false);
+	if (w->opcode == SN_READ) {
+		dead_payload = sn_dead_payload(q, &h, dead);
+		ret = sn_link_send(q->tx_link, &h, dead_payload, false);
+	} else {
+		ret = sn_fragments_send(q->tx_link, &h, q->outgoing, &q->outgoing_offset, false);
+	}
 	if (!ret) {
 		q->outgoing_sent = true;
 		q->deadline = ktime_get_ns() + sn_ack_timeout_ns(q->attr.timeout);

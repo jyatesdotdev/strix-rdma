@@ -106,4 +106,8 @@ static inline int sn_rnr_retry_take(unsigned int *used, unsigned int limit)
 #define SN_LS_STARTING		0U
 #define SN_LS_QUARANTINED	1U
 #define SN_LINK_HELLO_NS	100000000ULL
+/* An up link silent this long (local running time) is quarantined, unless it
+ * is the last; a gap between engine passes this long restarts the clock. */
+#define SN_LINK_SILENCE_NS	1000000000ULL
+#define SN_PASS_GAP_NS		50000000ULL
 #endif

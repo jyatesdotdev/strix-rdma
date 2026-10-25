@@ -166,6 +166,8 @@ struct sn_qp {
 	 * latest request (replies go there); the link holding the armed landing;
 	 * the link a READ response bursts on. Non-owning. */
 	struct sn_link *tx_link, *in_link, *zc_link, *resp_link;
+	/* A restarted attempt's dead link, by the receiver's nonce for it. */
+	u64 dead_nonce;
 	/* Striping (stripe_percent), sender: the split point of the active SQ
 	 * operation (0 when not striped) and the next framed byte to send. */
 	u32 stripe_point, stripe_offset;
@@ -279,6 +281,10 @@ struct sn_link {
 	u64 next_link_hello, last_rx_ns;
 	struct sn_header control[SN_CONTROL_SLOTS];
 	unsigned int control_head, control_count;
+	/* After quarantine: the dead pairing, sent as SN_LINK_DOWN on every
+	 * other up link until the peer acknowledges it. */
+	u64 down_n, down_p, next_down;
+	bool down_pending;
 };
 struct sn_device {
 	struct ib_device ib;
@@ -289,7 +295,9 @@ struct sn_device {
 	/* v4: this module instance's token, and the peer's (learned from its
 	 * first LINK_HELLO; any other later quarantines that link). */
 	u64 token_hi, token_lo, peer_token_hi, peer_token_lo;
-	u64 link_quarantines;
+	u64 link_quarantines, link_silences, attempts_superseded;
+	/* When the engine last ran: a long gap is no evidence of silence. */
+	u64 last_engine_ns;
 	/* Serializes uverbs objects, worker copies, admission, and property state,
 	 * for the device and its link. */
 	struct mutex lock;
