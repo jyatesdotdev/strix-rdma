@@ -1,6 +1,54 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-10-25 — the mid-burst-pull wedge: router side localized; stock thunderbolt-net recovers
+- **Trial 1** (grouped, fresh HopIDs and ring rotation, `a98999d`): landed 70 s
+  after `perftest` had ended, an idle pull; rejoined. The ring rotation was
+  dead code: this NHI has three rings (control channel plus 1 and 2, NHI adapter
+  `max_in_hop_id` 2), and each link already uses both usable ones.
+- **Trial 2** (fresh HopIDs, `ib_write_bw` 600 s): the operation in flight
+  restarted on 0-2 (`attempts_restarted` 1, peer superseded 1), `perftest`
+  162,099 × 4 MiB at 2,161 MiB/s average, rc 0. **The re-plug wedged anyway**,
+  on fresh HopIDs: stale HopID state is not the cause.
+- **The wedged state, read-only through debugfs:** every path entry correct and
+  identical to the healthy domain (old entries disabled, flow control
+  cleared, new ones programmed). On the stuck domain the NHI adapter's entry
+  for ring 1 (`1-0/port1 in_hop 1`) is PENDING on both hosts while the far
+  lane adapter's entry (`in_hop 10`) never saw a packet: frames enter the
+  host router and never reach the cable. XDomain control traffic over the
+  same NHI and cable works. The cable-side lane adapter had HEC Error latched
+  (`ADP_CS_3` bit 29, read-to-clear; clearing it changed nothing); no Flow
+  Control Error.
+- **A warm reboot clears it** (about 3 minutes, nobody at the machines); cable
+  1-2 then passed smoke/write/read byte-exact. No power-off is needed.
+- **Trial 3** (core experiment, never committed: a USB4 Downstream Port Reset
+  of the host router lane adapter when an XDomain that had native DMA paths
+  is unplugged, `Y-pulls/dpr-experiment.diff`): the reset ran on both hosts
+  (HEC latched on max, clear on max2), `perftest` 163,944 × 4 MiB at 2,186
+  MiB/s, rc 0, and **the re-plug wedged with the same signature**. Probe-time
+  host reset (`tb_switch_reset_host`) is that same lane-adapter reset and does
+  not touch the NHI adapter, so whatever a reboot resets is likely firmware's.
+  Reverted to the previous `thunderbolt.ko`.
+- **Stock comparison** (stock `thunderbolt.ko` from the initramfs, stock
+  `thunderbolt-net` loaded by path, none of our code; `iperf3 -P 4 --bidir`,
+  10.2 Gbit/s each way over cable 1-2): pulled at full load. The stock core
+  logged what ours never has: config-space read timeouts to the host router
+  for about 11 s and `hop deactivation failed for hop 0, index 1` (the NHI
+  adapter's ring 1 entry, where our wedge sits). **The re-plug recovered**:
+  ping, then 10.2/10.3 Gbit/s bidirectional, nothing pending. thunderbolt-net
+  uses one path pair (ring 1, HopID 8).
+- **So the wedge is ours, not the platform's.** What differs from stock: our
+  `thunderbolt.ko` patches (batched doorbells, per-frame interrupt
+  suppression, MSI-X flush, native path ownership), a second ring pair (ring
+  2, the zero-copy data plane, mid-burst at the pull), and the teardown order
+  of `strix_nhi`. Next: bisect, starting with our `thunderbolt.ko` plus its
+  `thunderbolt_net` under the same pull.
+- **Custom core and upstream:** the OS update removed the USB4STREAM
+  backport, not our patches; `strix_nhi` imports 7 symbols stock 7.2.8 lacks
+  (native paths ×3, ring batching ×3, `tb_ring_get_stats`). USB4STREAM is not
+  loaded on either host; if it is retired, the custom core shrinks from 22
+  patches to about 4.
+
 ## 2026-10-25 — rail groups: cable pulls on hardware; a mid-burst pull wedges that cable's path
 - Grouped boot (`1802cf2`, `rail_group=1`), someone at the machines. **Pull 1**,
   idle, cable 0-2: both hosts detached it in the same second ("left

@@ -12,8 +12,9 @@ Rail groups off: every gate and the recovery gates on the same build. **Cable
 pulls (2026-10-25):** requirement 1 held for every pull, idle, during a
 verified transfer and with a write in flight; requirement 4 held; requirement
 2 held after idle and between-operation pulls (rejoin in about 1 s) but **not
-after a pull that cut a heavy burst**: that cable's DMA path stayed dead across
-re-plugs until a power cycle (LOG.md). Nothing has been pushed.
+after a pull that cut a heavy burst**: that cable's DMA path stays dead across
+re-plugs until a warm reboot. Stock thunderbolt-net recovers from the same pull,
+so the cause is in our stack (LOG.md, 2026-10-25). Nothing has been pushed.
 
 ## Requirements
 
