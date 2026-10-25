@@ -210,6 +210,7 @@ static void sn_rendezvous_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(sn_rendezvous, sn_rendezvous_fn);
 static bool sn_unloading;
 static unsigned int sn_group_serial;
+static atomic_t sn_hop_rotor = ATOMIC_INIT(-1);
 #define SN_RENDEZVOUS_RETRY_MS	50
 #define SN_TOKEN_WARN_MS	5000
 static const uuid_t sn_uuid = UUID_INIT(0x9dfdfb88, 0xeaa4, 0x4d26,
@@ -696,7 +697,11 @@ static struct sn_link *sn_link_alloc(struct tb_service *svc)
 	/* Leave the low HopIDs to thunderbolt-net's login (it requires 8 and may
 	 * take more). TB-IP re-login fails while we hold its HopID, and our rings
 	 * gate on its carrier. */
-	ret = tb_xdomain_alloc_in_hopid(xd, 10);
+	/* Grouped: successive links rotate their input HopIDs (10, 12, 14), so a
+	 * re-plugged cable does not reuse the ones its predecessor just left
+	 * (see sn_fresh_hop in ring.c). */
+	ret = tb_xdomain_alloc_in_hopid(xd, rail_group ?
+		10 + 2 * (atomic_inc_return(&sn_hop_rotor) % 3) : 10);
 	if (ret < 0) {
 		kfree(l);
 		return ERR_PTR(ret);
