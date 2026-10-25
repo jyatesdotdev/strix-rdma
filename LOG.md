@@ -1,6 +1,20 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-10-25 — stage 3a reboot: max2 hung in shutdown; 3b step 1 offline
+- **max2 did not come back** from the reboot that installed the wire-v4
+  attempts build (`2825c3e`): it answered ping, refused SSH and port 8080
+  for over 4 minutes, consistent with a hang in late shutdown with the
+  network still up (round seventeen's symptom). The module running at
+  shutdown was stage 2 (`f6fa9df`), with both cables up and gufo running.
+  Earlier reboots today with the same pair (A, B, A2, B2, C) all came back.
+  No shutdown capture was armed, so the cause is unknown. **Stopped; needs a
+  physical power cycle.** max rebooted onto the v4 build and serves gufo.
+- Rail groups 3b step 1, offline: the engine is link-aware, with per-link
+  control queues, routing (attempt link, reply on arrival link) and the
+  SN_LINK_HELLO association with quarantine. Engine tests 53–56; six link
+  mutations caught; 93 offline checks; clean kernel build.
+
 ## 2026-10-25 — rail groups: recovery required; design v4; stage 2 on hardware
 - **Owner requirement:** pulling either cable must not error the QP; re-plug
   rejoins automatically. Design v2's deferred recovery was rejected.

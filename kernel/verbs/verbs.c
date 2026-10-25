@@ -335,7 +335,7 @@ static int sn_destroy_qp(struct ib_qp *ib, struct ib_udata *udata)
 	q->destroying = true;
 	d->qp = NULL;
 	sn_qp_error(q, IB_WC_WR_FLUSH_ERR);
-	d->control_count = 0;
+	sn_control_clear(d);
 	sn_cq_remove_qp(sn_cq(ib->send_cq), ib);
 	if (ib->recv_cq != ib->send_cq) sn_cq_remove_qp(sn_cq(ib->recv_cq), ib);
 	/* Worker copies also hold d->lock. DMA slots contain copies only, never
@@ -364,7 +364,7 @@ static int sn_modify_qp(struct ib_qp *ib, struct ib_qp_attr *a, int mask, struct
 			q->attr.qp_state = IB_QPS_RESET;
 			do { q->binding.local_generation = get_random_u64(); } while (!q->binding.local_generation);
 			q->binding.peer_generation = 0;
-			d->control_count = 0;
+			sn_control_clear(d);
 		}
 		ret = 0; goto out;
 	}

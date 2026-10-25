@@ -99,4 +99,11 @@ static inline int sn_rnr_retry_take(unsigned int *used, unsigned int limit)
 {
 	return limit == 7 || sn_retry_take(used, limit);
 }
+/* v4 links (docs/RAIL_GROUP.md): a device has up to SN_MAX_LINKS; each keeps
+ * its own control queue. Link states and the LINK_HELLO period. */
+#define SN_MAX_LINKS		2U
+#define SN_CONTROL_SLOTS	16U
+#define SN_LS_STARTING		0U
+#define SN_LS_QUARANTINED	1U
+#define SN_LINK_HELLO_NS	100000000ULL
 #endif

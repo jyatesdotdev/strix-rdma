@@ -5,6 +5,114 @@
 #define SN_FAULT_READY_LOST	1
 #define SN_FAULT_READY_LATE	2
 
+/* ---- v4 links (docs/RAIL_GROUP.md) ----
+ * A link ACCEPTS session and QP frames once it has recorded the peer's
+ * incarnation nonce, and SENDS them only once the peer has also echoed ours,
+ * so the first frame a peer sends after association is never dropped. An
+ * incarnation never comes back: any mismatch quarantines the link, whose rings
+ * stay stopped until its service is re-probed (no in-place restart). */
+static bool sn_link_accepts(const struct sn_link *l)
+{
+	return l && l->lstate != SN_LS_QUARANTINED && l->peer_nonce &&
+	       sn_link_local_ready(l);
+}
+static bool sn_link_up(const struct sn_link *l)
+{
+	return sn_link_accepts(l) && l->peer_echoed;
+}
+/* The first up link in slot order: stable until that link goes down. */
+static struct sn_link *sn_preferred_link(struct sn_device *d)
+{
+	unsigned int i;
+
+	for (i = 0; i < SN_MAX_LINKS; i++)
+		if (sn_link_up(d->links[i]))
+			return d->links[i];
+	return NULL;
+}
+/* want when it is up, otherwise any up link; NULL when none is. */
+static struct sn_link *sn_route(struct sn_device *d, struct sn_link *want)
+{
+	return sn_link_up(want) ? want : sn_preferred_link(d);
+}
+void sn_control_clear(struct sn_device *d)
+{
+	unsigned int i;
+
+	for (i = 0; i < SN_MAX_LINKS; i++)
+		if (d->links[i])
+			d->links[i]->control_count = 0;
+}
+static void sn_session_reset(struct sn_device *d);
+/* Stop using a link for good (until its service is re-probed). Its rings are
+ * stopped first, so nothing more of this incarnation lands anywhere. */
+static void sn_link_quarantine(struct sn_device *d, struct sn_link *l)
+{
+	unsigned int i;
+
+	if (l->lstate == SN_LS_QUARANTINED)
+		return;
+	sn_link_stop(l);
+	l->lstate = SN_LS_QUARANTINED;
+	l->control_count = 0;
+	d->link_quarantines++;
+	for (i = 0; i < SN_MAX_LINKS; i++)
+		if (sn_link_accepts(d->links[i]))
+			return;
+	/* No link left: the session ends (requirement 4). */
+	sn_session_reset(d);
+}
+static void sn_link_receive_hello(struct sn_device *d, struct sn_link *l,
+				  const struct sn_header *h)
+{
+	if (l->lstate == SN_LS_QUARANTINED || !sn_link_local_ready(l))
+		return;
+	if (h->sequence == d->token_hi && h->ack_sequence == d->token_lo) {
+		d->bad_frames++;	/* our own token: a loop, never a peer */
+		return;
+	}
+	if (!d->peer_token_hi && !d->peer_token_lo) {
+		d->peer_token_hi = h->sequence; d->peer_token_lo = h->ack_sequence;
+	} else if (h->sequence != d->peer_token_hi || h->ack_sequence != d->peer_token_lo) {
+		sn_link_quarantine(d, l);	/* another peer instance */
+		return;
+	}
+	if (!l->peer_nonce) {
+		l->peer_nonce = h->src_epoch;
+		l->hello_due = true;		/* echo it at once */
+	} else if (h->src_epoch != l->peer_nonce) {
+		sn_link_quarantine(d, l);	/* the peer re-probed, we did not */
+		return;
+	}
+	if (h->dst_epoch) {
+		if (h->dst_epoch != l->nonce) {
+			sn_link_quarantine(d, l);	/* it paired with another of us */
+			return;
+		}
+		l->peer_echoed = true;
+	}
+	l->peer_zdata = !!(h->total & SN_CAP_ZDATA);
+	l->last_rx_ns = ktime_get_ns();
+}
+/* LINK_HELLO every SN_LINK_HELLO_NS, and at once when the recorded peer
+ * nonce changes. Not activity: an idle pair must go quiet. */
+static void sn_link_progress(struct sn_device *d, struct sn_link *l, u64 now)
+{
+	struct sn_header h = {0};
+
+	if (l->lstate == SN_LS_QUARANTINED || !sn_link_local_ready(l))
+		return;
+	if (!l->hello_due && now < l->next_link_hello)
+		return;
+	h.opcode = SN_LINK_HELLO;
+	h.sequence = d->token_hi; h.ack_sequence = d->token_lo;
+	h.src_epoch = l->nonce; h.dst_epoch = l->peer_nonce; h.total = d->caps;
+	if (!sn_link_send(l, &h, NULL, true)) {
+		l->hello_due = false;
+		l->next_link_hello = now + SN_LINK_HELLO_NS;
+	}
+}
+
 /* Session handshake is wire-carried over the native rings. Static discovery
  * uses only immediate service properties (rxhop); epochs/generations in the
  * frames themselves reject stale sessions. HELLO/HELLO_ACK establish the
@@ -20,28 +128,29 @@ static void sn_session_reset(struct sn_device *d)
 	d->ready.local_echo = 0;
 	d->ready.peer_echo = 0;
 	d->peer_zc = false;
-	d->control_count = 0;
+	sn_control_clear(d);
 	if (q && q->bound) sn_qp_error(q, IB_WC_GENERAL_ERR);
 }
-static void sn_control_queue(struct sn_device *d, const struct sn_header *h)
+static void sn_control_queue(struct sn_link *l, const struct sn_header *h)
 {
 	unsigned int i;
 
 	/* One pending entry per handshake opcode; a newer echo REPLACES a stale
 	 * one. ACKs keep their identity coalescing in sn_ack(). Overflow just
-	 * drops: timers retry. */
-	for (i = 0; i < d->control_count; i++) {
-		struct sn_header *old = &d->control[(d->control_head + i) % ARRAY_SIZE(d->control)];
+	 * drops: timers retry. Each link has its own queue (v4). */
+	if (!l) return;
+	for (i = 0; i < l->control_count; i++) {
+		struct sn_header *old = &l->control[(l->control_head + i) % SN_CONTROL_SLOTS];
 		if (old->opcode == h->opcode) { *old = *h; return; }
 	}
-	if (d->control_count == ARRAY_SIZE(d->control)) return;
-	d->control[(d->control_head + d->control_count++) % ARRAY_SIZE(d->control)] = *h;
+	if (l->control_count == SN_CONTROL_SLOTS) return;
+	l->control[(l->control_head + l->control_count++) % SN_CONTROL_SLOTS] = *h;
 }
-static void sn_receive_hello(struct sn_device *d, const struct sn_header *h)
+static void sn_receive_hello(struct sn_device *d, struct sn_link *l, const struct sn_header *h)
 {
 	struct sn_header r = {0};
 
-	if (!sn_local_ready(&d->ready)) return;
+	if (!sn_local_ready(&d->ready) || !sn_link_accepts(l)) return;
 	if (d->ready.peer_epoch && d->ready.peer_epoch != h->src_epoch)
 		sn_session_reset(d);
 	d->ready.peer_epoch = h->src_epoch;
@@ -49,13 +158,13 @@ static void sn_receive_hello(struct sn_device *d, const struct sn_header *h)
 	d->peer_zc = !!(h->total & SN_CAP_ZDATA);
 	r.opcode = SN_HELLO_ACK; r.src_epoch = d->ready.local_epoch;
 	r.dst_epoch = h->src_epoch; r.total = d->caps;
-	sn_control_queue(d, &r);
+	sn_control_queue(l, &r);
 }
-static void sn_receive_hello_ack(struct sn_device *d, const struct sn_header *h)
+static void sn_receive_hello_ack(struct sn_device *d, struct sn_link *l, const struct sn_header *h)
 {
 	struct sn_header r = {0};
 
-	if (!sn_local_ready(&d->ready)) return;
+	if (!sn_local_ready(&d->ready) || !sn_link_accepts(l)) return;
 	if (h->dst_epoch != d->ready.local_epoch) return;
 	/* A valid echo proves the peer's current epoch. Adopt it and refresh our
 	 * own echo so a session where only one side reset still converges. */
@@ -68,7 +177,7 @@ static void sn_receive_hello_ack(struct sn_device *d, const struct sn_header *h)
 		d->ready.local_echo = h->src_epoch;
 		r.opcode = SN_HELLO_ACK; r.src_epoch = d->ready.local_epoch;
 		r.dst_epoch = h->src_epoch; r.total = d->caps;
-		sn_control_queue(d, &r);
+		sn_control_queue(l, &r);
 	}
 	d->ready.peer_echo = d->ready.local_epoch;
 	d->ready.peer_ready = 1;
@@ -96,7 +205,7 @@ static u32 sn_bind_flags(const struct sn_qp *q)
 {
 	return q->attr.qp_state == IB_QPS_RTR ? SN_BIND_RTR : 0;
 }
-static void sn_receive_bind(struct sn_device *d, const struct sn_header *h, bool ack)
+static void sn_receive_bind(struct sn_device *d, struct sn_link *l, const struct sn_header *h, bool ack)
 {
 	struct sn_qp *q = d->qp;
 	struct sn_header r = {0};
@@ -114,7 +223,7 @@ static void sn_receive_bind(struct sn_device *d, const struct sn_header *h, bool
 		return;
 	if (q->bound && q->binding.peer_generation != h->src_generation) {
 		/* The peer recreated its QP; never silently re-pair. */
-		d->control_count = 0;
+		sn_control_clear(d);
 		sn_qp_error(q, IB_WC_GENERAL_ERR);
 		return;
 	}
@@ -129,7 +238,7 @@ static void sn_receive_bind(struct sn_device *d, const struct sn_header *h, bool
 		r.src_epoch = d->ready.local_epoch; r.dst_epoch = h->src_epoch;
 		r.sequence = q->attr.sq_psn; r.ack_sequence = q->attr.rq_psn;
 		r.total = sn_bind_flags(q);
-		sn_control_queue(d, &r);
+		sn_control_queue(l, &r);
 	}
 	if (!q->bound) {
 		q->binding.local_epoch = d->ready.local_epoch;
@@ -230,7 +339,7 @@ static int sn_stripe_send(struct sn_device *d, struct sn_qp *q)
 	while (q->stripe_offset < w->length) {
 		const void *src;
 
-		if (sn_ring_tx_queued(d) >= inflight)
+		if (sn_link_tx_queued(q->tx_link) >= inflight)
 			return -EAGAIN;
 		src = sn_mr_cpu(w->mr, w->address + q->stripe_offset);
 		if (!src)
@@ -240,7 +349,7 @@ static int sn_stripe_send(struct sn_device *d, struct sn_qp *q)
 		h.ack_sequence = q->attempt;
 		h.offset = q->stripe_offset;
 		h.length = min_t(u32, w->length - q->stripe_offset, SN_PAYLOAD);
-		ret = sn_ring_send(d, &h, src, false);
+		ret = sn_link_send(q->tx_link, &h, src, false);
 		if (ret)
 			return ret;
 		q->stripe_offset += h.length;
@@ -254,6 +363,7 @@ static int sn_ack(struct sn_qp *q, u32 opcode, u64 sequence, u32 status, u64 att
 {
 	struct sn_device *d = sn_dev(q->ib.device);
 	struct sn_header h = sn_out_header(q, opcode);
+	struct sn_link *l;
 	unsigned int i;
 
 	if (opcode == SN_ACK || opcode == SN_READ_ACK) {
@@ -269,18 +379,23 @@ static int sn_ack(struct sn_qp *q, u32 opcode, u64 sequence, u32 status, u64 att
 	h.ack_sequence = sequence; h.status = status;
 	/* v4: READY and ACK echo the attempt they answer; READ_ACK has none. */
 	if (opcode != SN_READ_ACK) h.offset = (u32)attempt;
-	for (i = 0; i < d->control_count; i++) {
-		struct sn_header *old = &d->control[(d->control_head + i) % ARRAY_SIZE(d->control)];
+	/* A reply follows the request it answers: the inbound operation's
+	 * arrival link, or for READ_ACK our READ attempt's link. With no link
+	 * up the session is ending; the peer's retransmit asks again. */
+	l = sn_route(d, opcode == SN_READ_ACK ? q->tx_link : q->in_link);
+	if (!l) return 0;
+	for (i = 0; i < l->control_count; i++) {
+		struct sn_header *old = &l->control[(l->control_head + i) % SN_CONTROL_SLOTS];
 		if (old->opcode == opcode && old->ack_sequence == sequence) {
 			*old = h;
 			return 0;
 		}
 	}
-	if (d->control_count == ARRAY_SIZE(d->control)) {
+	if (l->control_count == SN_CONTROL_SLOTS) {
 		sn_qp_error(q, IB_WC_GENERAL_ERR);
 		return -ENOSPC;
 	}
-	d->control[(d->control_head + d->control_count++) % ARRAY_SIZE(d->control)] = h;
+	l->control[(l->control_head + l->control_count++) % SN_CONTROL_SLOTS] = h;
 	return 0;
 }
 void sn_engine_reset(struct sn_qp *q)
@@ -298,6 +413,7 @@ void sn_engine_reset(struct sn_qp *q)
 	q->zc_tx_moved_ns = q->zc_rx_moved_ns = 0;
 	q->zc_tx_stall_noted = q->zc_rx_stall_noted = false;
 	q->stripe_point = q->stripe_offset = 0; q->attempt = 0;
+	q->tx_link = q->zc_link = q->resp_link = NULL;
 	q->rx_stripe_point = q->rx_stripe_received = 0;
 	q->rx_stripe_mr = NULL; q->rx_stripe_address = 0; q->rx_zc_landed = false;
 	memset(&q->receive, 0, sizeof(q->receive));
@@ -321,6 +437,7 @@ static void sn_send_complete(struct sn_qp *q)
 	q->zc_state = SN_ZC_NONE; q->zc_offset = 0;
 	q->zc_tx_moved_ns = 0; q->zc_tx_stall_noted = false;
 	q->stripe_point = q->stripe_offset = 0;
+	q->tx_link = NULL;
 	q->progress_deadline = ktime_get_ns() + 30000000000ULL;
 	if (ret) sn_qp_error(q, IB_WC_GENERAL_ERR);
 }
@@ -336,9 +453,9 @@ static bool sn_response_zc(const struct sn_qp *q)
  * byte stream is header-less, so two bursts interleaved there could not be
  * separated, and frames from a superseded attempt cannot be recalled. This is
  * the guard zero-copy WRITE needed retrofitted; a response starts behind it. */
-static bool sn_response_may_burst(struct sn_device *d, struct sn_qp *q)
+static bool sn_response_may_burst(struct sn_qp *q)
 {
-	return q->zc_state != SN_ZC_SENDING && sn_data_tx_drained(d);
+	return q->zc_state != SN_ZC_SENDING && sn_data_tx_drained(q->resp_link);
 }
 /* Release the source MR a zero-copy READ response retains. The staged path
  * snapshots into read_snapshot and drops the reference at once; the zero-copy
@@ -546,8 +663,9 @@ static void sn_read_response_rearm(struct sn_device *d, struct sn_qp *q,
 	 *  - Ring drained: the frames were delivered and the READ_ACK was lost, so the
 	 *    requester is waiting for data that will never arrive. Re-burst from zero.
 	 */
-	if (!q->response_active || (q->response_sent && sn_data_tx_drained(d))) {
+	if (!q->response_active || (q->response_sent && sn_data_tx_drained(q->resp_link))) {
 		d->zc_read_rearm++;
+		q->resp_link = q->in_link;	/* reply on the link the request arrived on */
 		q->response_active = true; q->response_sent = false;
 		q->response_offset = 0;
 		q->response_deadline = ktime_get_ns() + 30000000000ULL;
@@ -658,7 +776,7 @@ static void sn_receive_zc(struct sn_qp *q, const struct sn_header *h)
 		q->remote_mr = sn_mr_get(q, h->rkey, h->address, h->total,
 					 IB_ACCESS_REMOTE_READ);
 		if (!q->remote_mr) { sn_request_error(q, h, SN_ACCESS); return; }
-		q->read_request = *h;
+		q->read_request = *h; q->resp_link = q->in_link;
 		q->response_active = true; q->response_sent = false;
 		q->response_offset = q->response_retries = 0;
 		q->response_deadline = ktime_get_ns() + 30000000000ULL;
@@ -716,11 +834,11 @@ static void sn_receive_zc(struct sn_qp *q, const struct sn_header *h)
 	/* A striped operation bursts only up to its split point; the framed rest
 	 * (SN_STRIPE) places into the same target as it arrives. */
 	q->zc_expect = true; q->zc_total = h->offset ? h->offset : h->total; q->zc_received = 0;
-	q->zc_mr = target; q->zc_address = target_address;
+	q->zc_mr = target; q->zc_address = target_address; q->zc_link = q->in_link;
 	q->rx_stripe_point = h->offset; q->rx_stripe_received = 0; q->rx_zc_landed = false;
 	q->rx_stripe_mr = target; q->rx_stripe_address = target_address;
 	q->zc_rx_moved_ns = ktime_get_ns(); q->zc_rx_stall_noted = false;
-	if (sn_data_recv_start(d, q)) {
+	if (sn_data_recv_start(q->zc_link, q)) {
 		q->receive.active = 0; q->zc_expect = false;
 		sn_qp_error(q, IB_WC_GENERAL_ERR); return;
 	}
@@ -949,7 +1067,7 @@ static void sn_receive_request(struct sn_qp *q, const struct sn_header *h, const
 			ret = sn_mr_copy(q->remote_mr, h->address, q->read_snapshot, h->total, false);
 			sn_mr_put(q->remote_mr); q->remote_mr = NULL;
 			if (ret) { sn_request_error(q, h, SN_ACCESS); return; }
-			q->read_request = *h;
+			q->read_request = *h; q->resp_link = q->in_link;
 			q->response_active = true; q->response_sent = false;
 			q->response_offset = q->response_retries = 0;
 			q->response_deadline = ktime_get_ns() + 30000000000ULL;
@@ -981,7 +1099,7 @@ static void sn_receive_request(struct sn_qp *q, const struct sn_header *h, const
 	sn_operation_commit(&q->receive, SN_OK);
 	sn_ack(q, SN_ACK, h->sequence, SN_OK, h->ack_sequence);
 }
-void sn_engine_receive(struct sn_device *d, const void *frame, size_t bytes)
+void sn_engine_receive(struct sn_device *d, struct sn_link *l, const void *frame, size_t bytes)
 {
 	struct sn_qp *q = d->qp;
 	struct sn_header h;
@@ -1003,18 +1121,30 @@ void sn_engine_receive(struct sn_device *d, const void *frame, size_t bytes)
 		return;
 	}
 	switch (h.opcode) {
-	case SN_HELLO: sn_receive_hello(d, &h); return;
-	case SN_HELLO_ACK: sn_receive_hello_ack(d, &h); return;
-	case SN_BIND: sn_receive_bind(d, &h, false); return;
-	case SN_BIND_ACK: sn_receive_bind(d, &h, true); return;
-	/* v4 link frames: the link state machine (rail groups) handles them;
-	 * nothing here may count them as bad QP frames. */
-	case SN_LINK_HELLO: case SN_LINK_DOWN: return;
+	case SN_LINK_HELLO: sn_link_receive_hello(d, l, &h); return;
+	case SN_LINK_DOWN: return;	/* rail groups: next step */
+	}
+	/* Everything else needs a link that has recorded the peer's incarnation;
+	 * frames of any other incarnation never get this far. */
+	if (!sn_link_accepts(l)) return;
+	l->last_rx_ns = ktime_get_ns();
+	switch (h.opcode) {
+	case SN_HELLO: sn_receive_hello(d, l, &h); return;
+	case SN_HELLO_ACK: sn_receive_hello_ack(d, l, &h); return;
+	case SN_BIND: sn_receive_bind(d, l, &h, false); return;
+	case SN_BIND_ACK: sn_receive_bind(d, l, &h, true); return;
 	}
 	if (!q || !q->bound || !sn_qp_responds(q) || !sn_ready(&d->ready)) return;
 	if (!sn_admit(&q->binding, &h)) {
 		d->bad_frames++;
 		return;
+	}
+	/* Replies to the peer's requests go back on the link they arrived on. */
+	switch (h.opcode) {
+	case SN_SEND: case SN_WRITE: case SN_WRITE_IMM: case SN_READ:
+	case SN_ZC_SEND: case SN_ZC_WRITE: case SN_ZC_WRITE_IMM: case SN_ZC_READ:
+	case SN_STRIPE: case SN_READ_PROBE:
+		q->in_link = l;
 	}
 	/* Real traffic keeps the keepalive window open; the peer's keepalives
 	 * (SN_CREDIT) must not, or two idle hosts would keep each other warm. */
@@ -1035,7 +1165,7 @@ void sn_engine_receive(struct sn_device *d, const void *frame, size_t bytes)
 		break;
 	}
 }
-static int sn_fragments_send(struct sn_device *d, struct sn_header *h, const u8 *data,
+static int sn_fragments_send(struct sn_link *l, struct sn_header *h, const u8 *data,
 			     u32 *offset, bool reply)
 {
 	int ret;
@@ -1043,7 +1173,7 @@ static int sn_fragments_send(struct sn_device *d, struct sn_header *h, const u8 
 	do {
 		h->offset = *offset;
 		h->length = min_t(u32, h->total - *offset, SN_PAYLOAD);
-		ret = sn_ring_send(d, h, data + *offset, reply);
+		ret = sn_link_send(l, h, data + *offset, reply);
 		if (ret) return ret;
 		*offset += h->length;
 	} while (*offset < h->total);
@@ -1069,25 +1199,39 @@ void sn_engine_progress(struct sn_device *d)
 	struct sn_header h;
 	struct sn_wqe *w;
 	u64 now = ktime_get_ns();
+	unsigned int i;
 	int ret;
 
-	/* Retransmit HELLO until the reciprocal echoes complete the session. */
+	/* Per link: its incarnation handshake, then its control queue. Handshake
+	 * control (HELLO_ACK/BIND) must drain before full readiness; data ACKs
+	 * that cannot send yet stay queued. */
+	for (i = 0; i < SN_MAX_LINKS; i++) {
+		struct sn_link *l = d->links[i];
+
+		if (!l || d->dead) continue;
+		sn_link_progress(d, l, now);
+		/* Session frames go out only once the peer has echoed us; until
+		 * then they wait here (the link already accepts the peer's). */
+		if (!sn_link_up(l)) continue;
+		while (l->control_count) {
+			h = l->control[l->control_head];
+			ret = sn_link_send(l, &h, NULL, true);
+			if (ret) break;
+			l->control_head = (l->control_head + 1) % SN_CONTROL_SLOTS;
+			l->control_count--;
+		}
+	}
+	/* Retransmit HELLO, on every up link, until the reciprocal echoes
+	 * complete the session. */
 	if (!d->dead && sn_local_ready(&d->ready) && !sn_ready(&d->ready) &&
-	    now >= d->next_hello) {
+	    sn_preferred_link(d) && now >= d->next_hello) {
 		h = (struct sn_header){0};
 		h.opcode = SN_HELLO; h.src_epoch = d->ready.local_epoch;
 		h.dst_epoch = d->ready.peer_epoch; h.total = d->caps;
-		sn_ring_send(d, &h, NULL, true);
+		for (i = 0; i < SN_MAX_LINKS; i++)
+			if (sn_link_up(d->links[i]))
+				sn_link_send(d->links[i], &h, NULL, true);
 		d->next_hello = now + SN_HELLO_INTERVAL_NS;
-	}
-	/* Handshake control (HELLO_ACK/BIND) must drain before full readiness;
-	 * data ACKs that cannot send yet stay queued. */
-	while (d->control_count) {
-		h = d->control[d->control_head];
-		ret = sn_ring_send(d, &h, NULL, true);
-		if (ret) break;
-		d->control_head = (d->control_head + 1) % ARRAY_SIZE(d->control);
-		d->control_count--;
 	}
 	if (!sn_ready(&d->ready) || d->dead) goto watchdog;
 	/* Retransmit BIND while the QP waits to pair; sn_ready is required. */
@@ -1100,7 +1244,7 @@ void sn_engine_progress(struct sn_device *d)
 		h.src_epoch = d->ready.local_epoch; h.dst_epoch = d->ready.peer_epoch;
 		h.sequence = q->attr.sq_psn; h.ack_sequence = q->attr.rq_psn;
 		h.total = sn_bind_flags(q);
-		sn_control_queue(d, &h);
+		sn_control_queue(sn_preferred_link(d), &h);
 		q->next_bind = now + SN_BIND_INTERVAL_NS;
 	}
 	if (!q || !q->bound || !sn_qp_responds(q)) goto watchdog;
@@ -1124,7 +1268,7 @@ void sn_engine_progress(struct sn_device *d)
 		}
 		h = sn_out_header(q, SN_CREDIT);
 		h.sequence = q->credit_revision + 1; h.total = q->rq_count;
-		if (!sn_ring_send(d, &h, NULL, true)) {
+		if (!sn_link_send(sn_preferred_link(d), &h, NULL, true)) {
 			q->credit_revision++; q->last_credit = q->rq_count;
 			q->credit_sent = true;
 		}
@@ -1149,7 +1293,7 @@ void sn_engine_progress(struct sn_device *d)
 			 * keeps running. */
 			if (!q->response_sent)
 				d->zc_fb_wait_midpost++;
-			else if (!sn_data_tx_drained(d)) {
+			else if (!sn_data_tx_drained(q->resp_link)) {
 				d->zc_fb_wait_drain++;
 				sn_stall_snapshot(d, q, 0);
 			}
@@ -1185,7 +1329,7 @@ void sn_engine_progress(struct sn_device *d)
 				p.sequence = q->read_request.sequence;
 				p.ack_sequence = q->read_request.ack_sequence;
 				p.total = q->read_request.total;
-				if (!sn_ring_send(d, &p, NULL, false))
+				if (!sn_link_send(sn_route(d, q->resp_link), &p, NULL, false))
 					d->zc_read_probe++;
 				q->response_deadline = now + sn_response_timeout_ns(q);
 			} else {
@@ -1194,7 +1338,7 @@ void sn_engine_progress(struct sn_device *d)
 			}
 		}
 		if (!q->response_sent) {
-			if (sn_response_zc(q) && !sn_response_may_burst(d, q)) {
+			if (sn_response_zc(q) && !sn_response_may_burst(q)) {
 				/* A response that cannot even start within its budget fails the
 				 * QP rather than deferring forever. */
 				if (now >= q->response_deadline) {
@@ -1203,13 +1347,13 @@ void sn_engine_progress(struct sn_device *d)
 				}
 			} else {
 				if (sn_response_zc(q)) {
-					ret = sn_data_response_burst(d, q);
+					ret = sn_data_response_burst(q->resp_link, q);
 				} else {
 					h = sn_out_header(q, SN_READ_REPLY);
 					h.sequence = q->read_request.sequence;
 					h.ack_sequence = q->read_request.ack_sequence;
 					h.total = q->read_request.total;
-					ret = sn_fragments_send(d, &h, q->read_snapshot,
+					ret = sn_fragments_send(q->resp_link, &h, q->read_snapshot,
 								&q->response_offset, true);
 				}
 				if (!ret) {
@@ -1225,6 +1369,9 @@ void sn_engine_progress(struct sn_device *d)
 	w = &q->sq[q->sq_head];
 	if (!q->active) {
 		if (q->next_sequence == U64_MAX) { sn_qp_error(q, IB_WC_GENERAL_ERR); return; }
+		/* v4: the attempt's frames, burst and landing all use one link. */
+		q->tx_link = sn_preferred_link(d);
+		if (!q->tx_link) goto watchdog;
 		/* post_send checked alignment; the data plane itself may be absent
 		 * (thunderbolt-net holds the second ring pair) or switched off. */
 		q->zc_op = sn_zc_eligible(d, w);
@@ -1258,7 +1405,7 @@ void sn_engine_progress(struct sn_device *d)
 		 * round twelve's withheld final frame. The drain deferral below
 		 * waits it out silently, so record it here. */
 		if (q->zc_state == SN_ZC_SENT && !q->zc_tx_stall_noted &&
-		    now - q->zc_tx_moved_ns >= SN_BURST_STALL_NS && !sn_data_tx_drained(d)) {
+		    now - q->zc_tx_moved_ns >= SN_BURST_STALL_NS && !sn_data_tx_drained(q->tx_link)) {
 			q->zc_tx_stall_noted = true;
 			d->zc_burst_stalls++;
 			sn_stall_snapshot(d, q, SN_SNAP_BURST);
@@ -1274,7 +1421,7 @@ void sn_engine_progress(struct sn_device *d)
 		 * Bounded by the normal retry budget, so a ring that never drains fails
 		 * the QP instead of deferring forever. A descriptor retransmit from
 		 * SN_ZC_WAIT needs no such barrier -- nothing has been posted yet. */
-		if (q->zc_state == SN_ZC_SENT && !sn_data_tx_drained(d)) {
+		if (q->zc_state == SN_ZC_SENT && !sn_data_tx_drained(q->tx_link)) {
 			if (!sn_retry_take(&q->retries, q->attr.retry_cnt)) {
 				sn_qp_error(q, IB_WC_RETRY_EXC_ERR); return;
 			}
@@ -1296,7 +1443,7 @@ void sn_engine_progress(struct sn_device *d)
 			if (!sn_retry_take(&q->retries, q->attr.retry_cnt)) {
 				sn_qp_error(q, IB_WC_RETRY_EXC_ERR); return;
 			}
-			ret = sn_ring_send(d, &p, NULL, false);
+			ret = sn_link_send(q->tx_link, &p, NULL, false);
 			if (ret && ret != -EAGAIN) { sn_qp_error(q, IB_WC_GENERAL_ERR); return; }
 			d->zc_retries++; d->zc_ack_probe++;
 			q->deadline = now + sn_ack_timeout_ns(q->attr.timeout);
@@ -1359,7 +1506,7 @@ void sn_engine_progress(struct sn_device *d)
 					unsigned int every;
 
 					if (q->zc_expect) { ret = 0; break; }
-					q->zc_mr = w->mr; q->zc_address = w->address;
+					q->zc_mr = w->mr; q->zc_address = w->address; q->zc_link = q->tx_link;
 					q->zc_total = w->length; q->zc_received = 0;
 					q->zc_expect = true; q->zc_read_armed = true;
 					q->zc_rx_moved_ns = now; q->zc_rx_stall_noted = false;
@@ -1367,7 +1514,7 @@ void sn_engine_progress(struct sn_device *d)
 					every = READ_ONCE(sn_zc_read_fault);
 					d->zc_read_ops++;
 					q->zc_read_fault = every && !(d->zc_read_ops % every);
-					if (sn_data_recv_start(d, q)) {
+					if (sn_data_recv_start(q->zc_link, q)) {
 						q->zc_expect = q->zc_read_armed = false;
 						q->zc_mr = NULL; q->zc_address = 0;
 						sn_qp_error(q, IB_WC_GENERAL_ERR); return;
@@ -1376,7 +1523,7 @@ void sn_engine_progress(struct sn_device *d)
 				/* The descriptor names the responder's source MR; the reply
 				 * itself is header-less payload on the data ring. */
 				h.opcode = SN_ZC_READ;
-				ret = sn_ring_send(d, &h, NULL, false);
+				ret = sn_link_send(q->tx_link, &h, NULL, false);
 				if (!ret) {
 					q->outgoing_sent = true;
 					q->deadline = ktime_get_ns() + sn_ack_timeout_ns(q->attr.timeout);
@@ -1384,7 +1531,7 @@ void sn_engine_progress(struct sn_device *d)
 				break;
 			}
 			h = sn_zc_descriptor(q, w);
-			ret = sn_ring_send(d, &h, NULL, false);
+			ret = sn_link_send(q->tx_link, &h, NULL, false);
 			if (!ret) {
 				q->zc_state = SN_ZC_WAIT; q->zc_offset = 0;
 				q->deadline = ktime_get_ns() + sn_ack_timeout_ns(q->attr.timeout);
@@ -1407,7 +1554,7 @@ void sn_engine_progress(struct sn_device *d)
 				if (!q->zc_tx_moved_ns) q->zc_tx_moved_ns = now;
 				/* A striped operation feeds both rings in the same pass;
 				 * it is sent once both parts are queued. */
-				ret = sn_data_send_burst(d, q);
+				ret = sn_data_send_burst(q->tx_link, q);
 				if (!ret || ret == -EAGAIN) {
 					int stripe = sn_stripe_send(d, q);
 
@@ -1434,8 +1581,8 @@ void sn_engine_progress(struct sn_device *d)
 		if (ret && ret != -EAGAIN) sn_qp_error(q, IB_WC_GENERAL_ERR);
 		goto watchdog;
 	}
-	if (w->opcode == SN_READ) ret = sn_ring_send(d, &h, NULL, false);
-	else ret = sn_fragments_send(d, &h, q->outgoing, &q->outgoing_offset, false);
+	if (w->opcode == SN_READ) ret = sn_link_send(q->tx_link, &h, NULL, false);
+	else ret = sn_fragments_send(q->tx_link, &h, q->outgoing, &q->outgoing_offset, false);
 	if (!ret) {
 		q->outgoing_sent = true;
 		q->deadline = ktime_get_ns() + sn_ack_timeout_ns(q->attr.timeout);

@@ -78,7 +78,7 @@ if grep -F 'tb_property_add_data(dir, "session"' "$main" "$tmp/native.patch" >/d
     echo 'session DATA property must not return; handshake is wire-carried' >&2; exit 1
 fi
 awk '
- /^int sn_ring_send\(/ { f=1 }
+ /^int sn_link_send\(/ { f=1 }
  f && /bool hs = h->opcode >= SN_HELLO && h->opcode <= SN_BIND_ACK;/ { hs=1 }
  f && /hs \? !sn_local_ready\(&d->ready\) : !sn_ready\(&d->ready\)/ { if (hs) { passed=1; exit } }
  END { if (!passed) exit 1 }

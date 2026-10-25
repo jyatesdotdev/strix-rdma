@@ -327,22 +327,59 @@ int sn_rings_stop(struct sn_link *l)
 	l->tx_head = l->tx_tail = l->rx_tail = 0;
 	return 0;
 }
-int sn_ring_send(struct sn_device *d, struct sn_header *h, const void *payload, bool control)
+/* The link's rings and paths are up and it has not been quarantined. */
+bool sn_link_local_ready(const struct sn_link *l)
 {
-	struct sn_link *l = d->link;
+	return l && l->rings_started && l->paths_active && l->rx_primed &&
+	       !l->reset_rings && l->lstate != SN_LS_QUARANTINED &&
+	       !l->device->dead && l->device->ready.carrier;
+}
+/* Quarantine (protocol.c): stop the link's rings. tb_ring_stop() disables the
+ * ring and joins its callbacks, so no DMA from this incarnation lands after
+ * this returns. Paths, HopIDs, buffers and the ring objects stay until the
+ * service is removed: v4 never restarts a link in place. */
+void sn_link_stop(struct sn_link *l)
+{
+	struct sn_device *d = l->device;
+
+	lockdep_assert_held(&d->lock);
+	if (l->data_rings_started) {
+		if (l->data_tx_ring) tb_ring_stop(l->data_tx_ring);
+		if (l->data_rx_ring) tb_ring_stop(l->data_rx_ring);
+		l->data_rings_started = false;
+	}
+	if (l->rings_started) {
+		tb_ring_stop(l->tx_ring);
+		tb_ring_stop(l->rx_ring);
+		l->rings_started = false;
+	}
+	if (d->link == l) {
+		d->zdata = false;
+		d->ready.rings_started = 0;
+	}
+}
+int sn_link_send(struct sn_link *l, struct sn_header *h, const void *payload, bool control)
+{
+	struct sn_device *d;
 	struct sn_slot *s;
+	bool link = h->opcode == SN_LINK_HELLO || h->opcode == SN_LINK_DOWN;
 	bool hs = h->opcode >= SN_HELLO && h->opcode <= SN_BIND_ACK;
 	unsigned int limit = SN_RING_SIZE - 1;
 	int ret;
 
+	if (!l)
+		return -ENOLINK;
+	d = l->device;
 	lockdep_assert_held(&d->lock);
+	if (!sn_link_local_ready(l))
+		return -ENOLINK;
 	if (d->dead || l->reset_rings ||
 	    smp_load_acquire(&tb_service_parent(l->service)->native_dma_stopping) ||
 	    READ_ONCE(tb_service_parent(l->service)->is_unplugged))
 		return -ENOLINK;
-	/* Handshake frames only need local paths; everything else needs the
-	 * fully established reciprocal session. */
-	if (hs ? !sn_local_ready(&d->ready) : !sn_ready(&d->ready))
+	/* Link frames need only the link; session handshake frames local paths;
+	 * everything else the fully established reciprocal session. */
+	if (!link && (hs ? !sn_local_ready(&d->ready) : !sn_ready(&d->ready)))
 		return -ENOLINK;
 	if (!control) limit -= SN_CONTROL_RESERVE;
 	while (l->tx_head != l->tx_tail &&
@@ -369,16 +406,16 @@ int sn_ring_send(struct sn_device *d, struct sn_header *h, const void *payload, 
 
 		l->tx_head++; d->tx_frames++;
 		WRITE_ONCE(l->last_tx_ns, now);
-		if (h->opcode != SN_CREDIT)
+		/* Keepalives and handshakes are not traffic: an idle pair goes
+		 * quiet (round nineteen, and v4's periodic LINK_HELLO). */
+		if (h->opcode != SN_CREDIT && !link && !hs)
 			WRITE_ONCE(d->last_activity_ns, now);
 	}
 	return ret;
 }
-unsigned int sn_ring_tx_queued(struct sn_device *d)
+unsigned int sn_link_tx_queued(struct sn_link *l)
 {
-	struct sn_link *l = d->link;
-
-	lockdep_assert_held(&d->lock);
+	lockdep_assert_held(&l->device->lock);
 	while (l->tx_head != l->tx_tail &&
 	       sn_slot_done(l, &l->tx[l->tx_tail % SN_RING_SIZE]) &&
 	       !l->tx[l->tx_tail % SN_RING_SIZE].canceled)
@@ -403,7 +440,7 @@ void sn_ring_receive(struct sn_device *d)
 		dma_rmb();
 		d->rx_frames++;
 		if (!(s->frame.flags & (RING_DESC_CRC_ERROR | RING_DESC_BUFFER_OVERRUN)))
-			sn_engine_receive(d, s->buffer, tb_ring_frame_size(&s->frame));
+			sn_engine_receive(d, l, s->buffer, tb_ring_frame_size(&s->frame));
 		s->frame.size = 0;
 		s->frame.flags = 0;
 		if (tb_ring_rx(l->rx_ring, &s->frame) && d->qp)
@@ -435,11 +472,15 @@ static int sn_data_enqueue(struct tb_ring *ring, struct sn_slot *slots,
  * when the data TX ring is full. The cursor belongs to the caller because not
  * every burst has an SQ WQE: a READ response bursts from the source MR the
  * request named and tracks its own offset. */
-static int sn_data_burst(struct sn_device *d, struct sn_mr *mr, u64 address,
+static int sn_data_burst(struct sn_link *l, struct sn_mr *mr, u64 address,
 			 u32 total, u32 *offset)
 {
-	struct sn_link *l = d->link;
+	struct sn_device *d;
 	int ret;
+
+	if (!l)
+		return -ENOLINK;
+	d = l->device;
 
 	lockdep_assert_held(&d->lock);
 	if (!d->zdata || d->dead || l->reset_rings)
@@ -494,21 +535,21 @@ static int sn_data_burst(struct sn_device *d, struct sn_mr *mr, u64 address,
 }
 /* Sender: queue the active SQ operation's payload from its own MR -- up to its
  * split point when striped, the rest going framed on the control ring. */
-int sn_data_send_burst(struct sn_device *d, struct sn_qp *q)
+int sn_data_send_burst(struct sn_link *l, struct sn_qp *q)
 {
 	struct sn_wqe *w = &q->sq[q->sq_head];
 
-	return sn_data_burst(d, w->mr, w->address,
+	return sn_data_burst(l, w->mr, w->address,
 			     q->stripe_point ? q->stripe_point : w->length, &q->zc_offset);
 }
 /* Responder: queue a zero-copy READ response straight from the source MR the
  * request named, which is retained until the READ_ACK. There is no SQ WQE for
  * it, so the cursor is the response's own. */
-int sn_data_response_burst(struct sn_device *d, struct sn_qp *q)
+int sn_data_response_burst(struct sn_link *l, struct sn_qp *q)
 {
 	if (!q->remote_mr)
 		return -EFAULT;
-	return sn_data_burst(d, q->remote_mr, q->read_request.address,
+	return sn_data_burst(l, q->remote_mr, q->read_request.address,
 		q->read_request.total, &q->response_offset);
 }
 /* Post more of the expected burst's landing-zone pages to the data RX ring.
@@ -516,11 +557,9 @@ int sn_data_response_burst(struct sn_device *d, struct sn_qp *q)
  * requester-addressed remote MR for a WRITE burst and the requester's own MR for
  * a READ response; q->zc_mr names it and is cleared the moment the expected byte
  * count lands. */
-static int sn_zdata_repost(struct sn_device *d, struct sn_qp *q)
+static int sn_zdata_repost(struct sn_link *l, struct sn_qp *q)
 {
-	struct sn_link *l = d->link;
-
-	lockdep_assert_held(&d->lock);
+	lockdep_assert_held(&l->device->lock);
 	if (!q->zc_mr)
 		return 0;
 	while (l->zdata_posted < q->zc_total &&
@@ -558,11 +597,12 @@ static int sn_zdata_repost(struct sn_device *d, struct sn_qp *q)
 /* Harvest completed data TX slots and report whether the ring is now empty.
  * A canceled slot is deliberately not harvested here, so it reads as not drained
  * and the caller's bounded retry budget fails the QP instead of spinning. */
-bool sn_data_tx_drained(struct sn_device *d)
+bool sn_data_tx_drained(struct sn_link *l)
 {
-	struct sn_link *l = d->link;
-
-	lockdep_assert_held(&d->lock);
+	/* A link that is gone or stopped holds nothing that can still go out. */
+	if (!l || !l->data_rings_started)
+		return true;
+	lockdep_assert_held(&l->device->lock);
 	while (l->data_tx_head != l->data_tx_tail &&
 	       sn_slot_done(l, &l->data_tx[l->data_tx_tail % SN_RING_SIZE])) {
 		if (l->data_tx[l->data_tx_tail % SN_RING_SIZE].canceled)
@@ -571,14 +611,15 @@ bool sn_data_tx_drained(struct sn_device *d)
 	}
 	return l->data_tx_head == l->data_tx_tail;
 }
-int sn_data_recv_start(struct sn_device *d, struct sn_qp *q)
+int sn_data_recv_start(struct sn_link *l, struct sn_qp *q)
 {
-	struct sn_link *l = d->link;
+	struct sn_device *d;
 	int ret;
 
-	lockdep_assert_held(&d->lock);
-	if (!q->zc_mr)
+	if (!l || !q->zc_mr)
 		return -EINVAL;
+	d = l->device;
+	lockdep_assert_held(&d->lock);
 	ret = sn_mr_ensure_mapped(d, q->zc_mr);
 	if (ret)
 		return ret;
@@ -586,7 +627,7 @@ int sn_data_recv_start(struct sn_device *d, struct sn_qp *q)
 		dma_sync_sg_for_device(q->zc_mr->map_dev, q->zc_mr->umem->sgt_append.sgt.sgl,
 			q->zc_mr->umem->sgt_append.sgt.orig_nents, DMA_FROM_DEVICE);
 	l->zdata_posted = 0;
-	return sn_zdata_repost(d, q);
+	return sn_zdata_repost(l, q);
 }
 /* Abort any in-progress zero-copy burst: stop+start both data rings (stop
  * synchronously joins the cancellation callbacks), drain every completed /
@@ -704,6 +745,6 @@ void sn_data_receive(struct sn_device *d)
 			sn_engine_zc_bytes(d->qp, size);
 		}
 	}
-	if (d->qp && d->qp->zc_expect)
-		sn_zdata_repost(d, d->qp);
+	if (d->qp && d->qp->zc_expect && d->qp->zc_link == l)
+		sn_zdata_repost(l, d->qp);
 }

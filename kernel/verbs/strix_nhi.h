@@ -162,6 +162,10 @@ struct sn_qp {
 	/* v4: the active SQ operation's attempt, from 1; requests carry it and
 	 * READY/RNR/STAGED answering another attempt are ignored. */
 	u32 attempt;
+	/* v4 routing: the SQ attempt's link; the arrival link of the peer's
+	 * latest request (replies go there); the link holding the armed landing;
+	 * the link a READ response bursts on. Non-owning. */
+	struct sn_link *tx_link, *in_link, *zc_link, *resp_link;
 	/* Striping (stripe_percent), sender: the split point of the active SQ
 	 * operation (0 when not striped) and the next framed byte to send. */
 	u32 stripe_point, stripe_offset;
@@ -264,11 +268,28 @@ struct sn_link {
 	 * answers EAGAIN, and tb_ring_stop() warns on a ring already stopped. */
 	bool data_rings_started;
 	bool reset_rings, static_published;
+	/* v4 link state (protocol.c): this incarnation's nonce, drawn at probe;
+	 * the peer's, recorded from its first LINK_HELLO; whether the peer has
+	 * echoed ours; SN_LS_*; an echo owed at once; the next periodic
+	 * LINK_HELLO; the last frame of the current pairing; whether the peer
+	 * runs the data plane on this link. Own control queue. */
+	u64 nonce, peer_nonce;
+	bool peer_echoed, hello_due, peer_zdata;
+	u8 lstate;
+	u64 next_link_hello, last_rx_ns;
+	struct sn_header control[SN_CONTROL_SLOTS];
+	unsigned int control_head, control_count;
 };
 struct sn_device {
 	struct ib_device ib;
-	/* The single link of this device (see struct sn_link). */
+	/* The single link of this device (see struct sn_link); links[0] names it
+	 * too, for the protocol engine, which iterates links[]. */
 	struct sn_link *link;
+	struct sn_link *links[SN_MAX_LINKS];
+	/* v4: this module instance's token, and the peer's (learned from its
+	 * first LINK_HELLO; any other later quarantines that link). */
+	u64 token_hi, token_lo, peer_token_hi, peer_token_lo;
+	u64 link_quarantines;
 	/* Serializes uverbs objects, worker copies, admission, and property state,
 	 * for the device and its link. */
 	struct mutex lock;
@@ -346,9 +367,6 @@ struct sn_device {
 	struct ib_qp wc_qp[2];
 	struct sn_readiness ready;
 	union ib_gid gid, peer_gid;
-	/* Control frames have priority over data; coalescing is by ACK identity. */
-	struct sn_header control[16];
-	unsigned int control_head, control_count;
 	/* Consecutive invalid remote directory snapshots; see sn_snapshot_check(). */
 	unsigned int invalid_snapshots;
 	/* Next allowed renotification while not ready; see sn_pass(). */
@@ -388,9 +406,14 @@ struct ib_mr *sn_reg_user_mr_dmabuf(struct ib_pd *pd, u64 offset, u64 length,
 				   u64 iova, int fd, int access,
 				   struct ib_dmah *dmah,
 				   struct uverbs_attr_bundle *attrs);
-int sn_ring_send(struct sn_device *d, struct sn_header *h, const void *payload, bool control);
-/* Frames queued on the control TX ring and not yet sent (ring.c). */
-unsigned int sn_ring_tx_queued(struct sn_device *d);
+int sn_link_send(struct sn_link *l, struct sn_header *h, const void *payload, bool control);
+/* Frames queued on the link's control TX ring and not yet sent (ring.c). */
+unsigned int sn_link_tx_queued(struct sn_link *l);
+/* The link's rings and paths are up (ring.c). */
+bool sn_link_local_ready(const struct sn_link *l);
+/* Stop a quarantined link's rings; tb_ring_stop joins their callbacks (ring.c). */
+void sn_link_stop(struct sn_link *l);
+void sn_control_clear(struct sn_device *d);
 /* A CPU pointer to the MR's bytes at address, or NULL when the MR has no
  * kernel mapping that can be read directly (mr.c). */
 const void *sn_mr_cpu(struct sn_mr *m, u64 address);
@@ -415,9 +438,9 @@ dma_addr_t sn_mr_dma(struct sn_mr *m, u64 address, u32 *max_len);
  * own: hardware showed a one-sided restart starves the peer's data TX of E2E
  * credits, so its next burst is never sent (docs/ZEROCOPY_VERBS.md, rounds nine
  * and eleven). */
-int sn_data_send_burst(struct sn_device *d, struct sn_qp *q);
-int sn_data_response_burst(struct sn_device *d, struct sn_qp *q);
-int sn_data_recv_start(struct sn_device *d, struct sn_qp *q);
+int sn_data_send_burst(struct sn_link *l, struct sn_qp *q);
+int sn_data_response_burst(struct sn_link *l, struct sn_qp *q);
+int sn_data_recv_start(struct sn_link *l, struct sn_qp *q);
 /* Abort an in-progress burst and reclaim both data rings (called from
  * sn_engine_reset so an aborted burst cannot poison the rings). */
 void sn_data_abort(struct sn_device *d);
@@ -431,11 +454,11 @@ void sn_stall_snapshot(struct sn_device *d, struct sn_qp *q, int status);
  * after it zeroes zc_received for the retransmitted descriptor. E2E neither loses
  * nor reorders frames, so once every posted slot is done, nothing more from the
  * superseded attempt can still arrive. */
-bool sn_data_tx_drained(struct sn_device *d);
+bool sn_data_tx_drained(struct sn_link *l);
 void sn_engine_zc_bytes(struct sn_qp *q, u32 bytes);
 int sn_data_rings_start(struct sn_link *l);
 int sn_mr_ensure_mapped(struct sn_device *d, struct sn_mr *m);
-void sn_engine_receive(struct sn_device *d, const void *frame, size_t bytes);
+void sn_engine_receive(struct sn_device *d, struct sn_link *l, const void *frame, size_t bytes);
 void sn_engine_progress(struct sn_device *d);
 void sn_engine_reset(struct sn_qp *q);
 #endif

@@ -178,6 +178,8 @@ MODULE_PARM_DESC(ack_drop,
 MODULE_PARM_DESC(zc_read_fault,
 	"Diagnostic: force every Nth zero-copy READ to time out near its tail (default 0 = off)");
 
+/* v4: this module instance, nonzero, drawn at load (docs/RAIL_GROUP.md). */
+static u64 sn_token_hi, sn_token_lo;
 static const uuid_t sn_uuid = UUID_INIT(0x9dfdfb88, 0xeaa4, 0x4d26,
 				      0x98, 0x92, 0x59, 0xf2, 0x08, 0x45, 0x51, 0x01);
 static struct tb_property_dir *sn_directory;
@@ -265,7 +267,9 @@ static int sn_refresh(struct sn_link *l)
 			}
 		}
 	}
-	if (!l->rings_started && d->ready.carrier)
+	/* A quarantined link is never restarted in place (v4); it rejoins only
+	 * when its service is re-probed. */
+	if (!l->rings_started && d->ready.carrier && l->lstate != SN_LS_QUARANTINED)
 		return sn_rings_start(l);
 	/* Retry a pending data-tuple enable after an earlier busy core. */
 	if (l->rings_started && !d->zdata && !l->zc_unavail && l->data_tx_ring) {
@@ -375,7 +379,7 @@ static int sn_thread(void *arg)
 	while (!kthread_should_stop()) {
 		bool kick = READ_ONCE(d->poll_kick);
 		bool pending = kick || sn_ring_pending(d) ||
-			       READ_ONCE(d->control_count);
+			       READ_ONCE(d->link->control_count);
 
 		if (pending || maintenance) {
 			/* Consume the latch only when this pass acts on it. Clearing it
@@ -440,7 +444,7 @@ static int sn_thread(void *arg)
 		 * device exists (it did with wait_event_timeout). */
 		wait_event_idle_timeout(d->poll_wait,
 			READ_ONCE(d->poll_kick) || sn_ring_pending(d) ||
-			READ_ONCE(d->control_count) ||
+			READ_ONCE(d->link->control_count) ||
 			READ_ONCE(d->dead) || kthread_should_stop(),
 			msecs_to_jiffies(1));
 		/* Attribute the wake: the latch is only set by sn_schedule, so a
@@ -501,7 +505,7 @@ static int sn_net_event(struct notifier_block *nb, unsigned long event, void *pt
 		d->ready.carrier = 0;
 		l->reset_rings = true;
 		if (event == NETDEV_UNREGISTER) { l->net_gone = true; l->netdev = NULL; }
-		d->control_count = 0;
+		sn_control_clear(d);
 		if (d->qp) sn_qp_error(d->qp, IB_WC_GENERAL_ERR);
 	}
 	mutex_unlock(&d->lock);
@@ -527,7 +531,10 @@ static int sn_probe(struct tb_service *svc, const struct tb_service_id *id)
 	if (!l) { dev_put(netdev); return -ENOMEM; }
 	d = ib_alloc_device(sn_device, ib);
 	if (!d) { dev_put(netdev); kfree(l); return -ENOMEM; }
-	d->link = l; l->device = d;
+	d->link = l; l->device = d; d->links[0] = l;
+	d->token_hi = sn_token_hi; d->token_lo = sn_token_lo;
+	/* This link incarnation: lives as long as the service stays bound. */
+	do { l->nonce = get_random_u64(); } while (!l->nonce);
 	l->service = svc; l->netdev = netdev;
 	l->in_hop = l->out_hop = -1;
 	l->in_hop2 = l->out_hop2 = -1;
@@ -728,6 +735,9 @@ static int __init sn_init(void)
 	int ret;
 
 	if (!enable) return -EACCES;
+	do {
+		sn_token_hi = get_random_u64(); sn_token_lo = get_random_u64();
+	} while (!sn_token_hi && !sn_token_lo);
 	ret = sn_crc_selftest();
 	if (ret) return ret;
 	sn_directory = tb_property_create_dir(&sn_uuid);
