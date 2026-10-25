@@ -1,13 +1,17 @@
 # Rail groups: one verbs device over two Thunderbolt links, with recovery
 
-Status: **design v4, stage 3 in progress.** Wire v4 with numbered attempts,
-the link handshake and whole-attempt failover run on hardware (`2825c3e`,
-`30e29b8`, `f26f6db`), still one cable per device. Stage 3c, step 1 makes the
-kernel side link-aware (per-NHI MR mappings, per-link data planes, link
-faults); grouping itself is step 2. Earlier and validated on hardware:
-bounded data-ring batching (`b7ab7d6`), DMA stopped before flush CQEs
-(`b51fc2f`), per-cable state split into `struct sn_link` (`f6fa9df`).
-Nothing has been pushed.
+Status: **design v4, stage 3 implemented; on hardware except the cable-pull
+gates.** `rail_group=1` (default off) makes one device per peer host over both
+cables (`d79d31e` and fixes to `1802cf2`). Validated on hardware, rail groups
+on: one faux-parented device per host, both links up; the grouped arm at
+baseline (SEND ×5 1,940–1,944, WRITE ×5 1,907–1,915 MiB/s); failover byte-exact
+on an unbind of the carrying link, a fault marked on the receiver, and a fault
+on the sender's link with a burst in flight (the operation restarted on the
+other cable); detach of a quarantined link under traffic; grouped shutdown.
+Rail groups off: every gate and the recovery gates on the same build. **Not
+yet done:** pulling and re-plugging cables (someone at the machines), so
+requirement 2 (re-plug rejoins) is untested on hardware. Nothing has been
+pushed.
 
 ## Requirements
 

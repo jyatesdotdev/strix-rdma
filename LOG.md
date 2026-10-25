@@ -1,6 +1,93 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-10-25 — rail groups 3c: link-aware kernel on hardware; grouping written and reviewed
+- **3c step 1 (`3c39e1d`) on hardware**, fresh reboot (shutdown capture armed,
+  both hosts came back): per-NHI MR mappings, per-link data planes, link
+  faults, all inert without `rail_group`. Every gate on both cables, GPU
+  paths, perftest, the recovery gates; no kernel messages. The full arm's
+  bulk numbers were low (SEND ×5 1,773–1,835, WRITE ×5 1,729–1,803 MiB/s;
+  31 burst stalls on max), with `strix_nhi0` on cable 1-2.0 this boot. **A
+  same-boot A/B cleared the code:** SEND/WRITE 2000 ×3 per cable in
+  alternating blocks, 15 minutes later: cable 0-2.0 SEND 1,935–1,939, WRITE
+  1,902–1,908; cable 1-2.0 SEND 1,887–1,940, WRITE 1,893–1,914 MiB/s; one
+  burst stall per host in 24 runs. The dip was transient, in the arm's first
+  minutes after boot; earlier arms on 1-2.0 (A-baseline, B2-control) were at
+  baseline too. The arm's poller profile follows `strix_nhi/1-2.0`, so it
+  only measures the busy poller when that cable probes first.
+- **3c step 2 (`d79d31e`), offline:** `rail_group=1` groups both cables to a
+  peer into one device (instance-token rendezvous, faux parent, poller
+  parking around detach, group lifecycle, provider update). Reviewed by two
+  fresh-context Opus reviewers: lifecycle SOUND (four minor findings, all
+  fixed), data path NEEDS CHANGES with no `rail_group=0` regression. The
+  blocking finding: a zero-copy descriptor held behind our own READ was
+  re-driven with no link after a failover, failing the QP. The new test for it
+  found a second, deadlock: a READ response orphaned by the failover still
+  owned the data TX ring. Both fixed; the TX-stall rule now needs another
+  link to have moved (a stalled peer stalls every link), and a faulted link no
+  longer counts as up. The engine harness delivers by cable, so the hosts'
+  slot orders can differ, as rendezvous order makes them on hardware. 104
+  offline checks, engine tests 57–64 (960 + 800 failover runs), 15 engine
+  mutations caught.
+- **Grouped boot 1 (`d79d31e`, `rail_group=1`):** one faux-parented device
+  per host, both links up, provider binding it; the whole grouped arm passed
+  (every gate, GPU, perftest). Unbinding max's carrying link mid `write 2000`
+  stayed byte-exact; max detached it, max2 quarantined its end on
+  SN_LINK_DOWN, and the remaining link carried SEND 1,935–1,939 and WRITE
+  1,898–1,906 MiB/s. The arm's own bulk numbers were low again (SEND
+  1,601–1,926, WRITE 1,297–1,483; 20 MiB exchange p99 40 ms), in the same
+  early-boot window as arm G. **Both hosts logged a core WARNING** in that
+  failover: `tb_ring_stop()` found the control RX ring's interrupt masked by
+  the core's polling mode. Fixed in `0a0e180` (unmask with the vector held
+  off).
+- **Grouped boot 2, first try:** a healthy link was quarantined seconds after
+  bring-up for a TX stall: the NHI's withheld lone frame (round twelve) on the
+  idle link's LINK_HELLO, against a 100 ms rule. The rule is now a counter
+  (`bfec4d1`).
+- **Grouped boot 2 (`bfec4d1`):** no link quarantined at bring-up; the reboot
+  into it (grouped shutdown with a detached and a quarantined link) came back
+  cleanly. `link_fault` on max2, the receiver, mid `write 2000`: byte-exact,
+  both ends quarantined that cable; then unbinding max2's quarantined link
+  under traffic: byte-exact. No kernel messages on either host, so the
+  polling-ring stop fix holds. **With both links up, bulk ran ~7–8% low and
+  stayed low** (SEND 1,766–1,802 four minutes after boot, 1,781–1,896 after
+  fifteen; WRITE 1,734–1,773), against SEND 1,935–1,939 / WRITE 1,900–1,906 on
+  the one link left: grouping overhead, not the early-boot dip. The group
+  poller's profile put it on the idle link (`tb_ring_poll`, spinlocks, MR map
+  lookups); `1802cf2` returns an idle link to its interrupt and trims the
+  per-pass work. Neither failover so far caught an operation in flight
+  (`attempts_restarted` 0): the smoke tool's write spends ~70% of its wall
+  time generating and checking patterns.
+- **Grouped boot 3 (`1802cf2`):** the grouped arm with both links up ran at
+  baseline: SEND ×5 1,940–1,944, WRITE ×5 1,907–1,915 MiB/s; ping 256 B p50
+  13.5 µs, 10 KiB exchange p50 21.2 µs; 5/20 MiB exchange p99 2.2/8.9 ms; no
+  burst stalls. **The first in-flight failover on hardware:** a script on max
+  waited for a burst in flight (`qp_zc_state 2`) and failed its link with
+  `link_fault`; the `write 2000` stayed byte-exact, max restarted the
+  operation (`attempts_restarted` 1) and max2 discarded the superseded
+  attempt (`attempts_superseded` 1). No kernel messages. The remaining link,
+  cable 1-2.0, then ran SEND 1,814–1,835 / WRITE 1,740–1,807 with burst
+  stalls (1 and 6): cable 1-2.0 intermittently runs 5–8% slow with stalls (arm
+  G too), and at other times at baseline (G's A/B, boot 1's remaining link),
+  on every build. Open.
+- **Default boot (`1802cf2`, `rail_group` off): the first gate failed for a
+  harness reason.** The hosts probed their cables in different orders, so
+  `strix_nhi0` was cable 1-2.0 on max and 0-2.0 on max2, and a smoke over
+  `strix_nhi0` on both could never pair (CQ deadline, `EBUSY`). Renaming
+  max2's devices (`rdma dev set`) fixed the run; `9ba618f` makes the bring-up
+  name single-cable devices in their cables' domain order, so a name is the
+  same cable on both hosts whatever the probe order (a rail group has one
+  device and needs none of this).
+  The resumed run passed every gate (both cables, GPU, perftest) and the
+  recovery gates (4 READ fallbacks across the pair); no kernel messages; both
+  gufo servers restored and ready. Bulk split by cable again: 0-2.0 at
+  baseline in both A/B blocks (SEND 1,920–1,938, WRITE 1,899–1,908); 1-2.0 low
+  in the arm (SEND 1,502–1,592, WRITE 1,515–1,562, ~20 burst stalls a host)
+  and the first block (1,600–1,691), near baseline in the second
+  (1,886–1,928). **Cable 1-2.0 (domain 1) has run intermittently slow with
+  burst stalls since this morning's re-plug and AC reset, on every build;
+  0-2.0 never has.** Reseating that cable is the next thing to try.
+
 ## 2026-10-25 — wire v4, link engine and failover code on hardware
 - After the AC power reset both cables linked at boot. `f26f6db` (wire v4
   attempts, link-aware engine, LINK_HELLO association, whole-attempt
