@@ -89,6 +89,26 @@ static bool sn_slot_peek(struct sn_slot *s)
 {
 	return READ_ONCE(s->done);
 }
+/* Stop the control ring pair. The RX ring runs in the core's polling mode,
+ * whose interrupt the core masks while we poll; tb_ring_stop() then finds it
+ * masked and warns (seen on hardware when a link was quarantined mid-traffic,
+ * 2026-10-25). Unmask it first, with the ring's vector held off so no
+ * interrupt can mask it again before the stop. */
+static void sn_ctl_rings_stop(struct sn_link *l)
+{
+	struct tb_ring *rx = l->rx_ring;
+
+	tb_ring_stop(l->tx_ring);
+	if (l->rx_polling && rx->irq > 0) {
+		disable_irq(rx->irq);
+		tb_ring_poll_complete(rx);
+		WRITE_ONCE(l->rx_poll_masked, false);
+		tb_ring_stop(rx);
+		enable_irq(rx->irq);
+	} else {
+		tb_ring_stop(rx);
+	}
+}
 /* Lock-free hint for the idle spin: any completed ring work pending? Runs only
  * in the poller, which is parked while a link is unpublished. */
 bool sn_ring_pending(struct sn_device *d)
@@ -340,8 +360,7 @@ int sn_rings_stop(struct sn_link *l)
 		l->data_rings_started = false;
 	}
 	if (l->rings_started) {
-		tb_ring_stop(l->tx_ring);
-		tb_ring_stop(l->rx_ring);
+		sn_ctl_rings_stop(l);
 		l->rings_started = false;
 	}
 	l->zdata = false;
@@ -390,8 +409,7 @@ void sn_link_stop(struct sn_link *l)
 		l->data_rings_started = false;
 	}
 	if (l->rings_started) {
-		tb_ring_stop(l->tx_ring);
-		tb_ring_stop(l->rx_ring);
+		sn_ctl_rings_stop(l);
 		l->rings_started = false;
 	}
 	l->zdata = false;

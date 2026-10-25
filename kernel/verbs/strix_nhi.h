@@ -357,6 +357,8 @@ struct sn_device {
 	 * first LINK_HELLO; any other later quarantines that link). */
 	u64 token_hi, token_lo, peer_token_hi, peer_token_lo;
 	u64 link_quarantines, link_silences, attempts_superseded, link_faults, link_tx_stalls;
+	/* Our own operations restarted as a new attempt on another link. */
+	u64 attempts_restarted;
 	struct sn_down downs[SN_DOWN_SLOTS];
 	unsigned int down_evict;
 	/* When the engine last ran: a long gap is no evidence of silence. */

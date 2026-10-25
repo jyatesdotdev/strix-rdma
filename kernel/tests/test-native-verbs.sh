@@ -100,6 +100,18 @@ awk '
  END { if (!passed) exit 1 }
 ' "$here/../verbs/ring.c"
 printf 'ok - sn_rings_stop stops the data rings only while they run (source contract)\n'
+# A polling control RX ring is stopped only unmasked, with its vector held off
+# (tb_ring_stop() warns on a masked one: seen on hardware, 2026-10-25).
+! grep -q 'tb_ring_stop(l->rx_ring)' "$here/../verbs/ring.c"
+awk '
+ /^static void sn_ctl_rings_stop\(/ { f=1 }
+ f && /disable_irq\(rx->irq\)/ { off=1 }
+ f && /tb_ring_poll_complete\(rx\)/ { if (!off) exit 1; unmasked=1 }
+ f && /tb_ring_stop\(rx\)/ && !stopped { if (!unmasked) exit 1; stopped=1 }
+ f && /enable_irq\(rx->irq\)/ { if (!stopped) exit 1; passed=1; exit }
+ END { if (!passed) exit 1 }
+' "$here/../verbs/ring.c"
+printf 'ok - a polling control RX ring is unmasked, vector held off, before it stops (source contract)\n'
 # The dynamic session handshake must be wire-carried: no DATA property blob,
 # handshake frames gated on local paths only, one-shot static rendezvous.
 if grep -F 'tb_property_add_data(dir, "session"' "$main" "$tmp/native.patch" >/dev/null; then

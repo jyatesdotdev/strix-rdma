@@ -58,6 +58,7 @@ static void sn_attempt_restart(struct sn_qp *q, struct sn_link *dead)
 		return;
 	}
 	q->attempt++;
+	sn_dev(q->ib.device)->attempts_restarted++;
 	q->dead_nonce = dead->peer_nonce;
 	q->tx_link = NULL;			/* re-picked from the up links */
 	q->zc_state = SN_ZC_NONE; q->zc_offset = 0;

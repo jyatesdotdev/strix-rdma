@@ -121,6 +121,7 @@ struct sn_device {
 	struct sn_link link_storage[SN_MAX_LINKS];
 	u64 token_hi, token_lo, peer_token_hi, peer_token_lo, link_quarantines;
 	u64 link_silences, attempts_superseded, last_engine_ns, link_faults, link_tx_stalls;
+	u64 attempts_restarted;
 	struct sn_down downs[SN_DOWN_SLOTS];
 	unsigned int down_evict;
 	struct sn_mr mr[2];

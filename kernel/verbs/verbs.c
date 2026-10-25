@@ -553,9 +553,11 @@ static ssize_t native_stats_show(struct device *dev, struct device_attribute *at
 	/* v4 links: lifetime counters, then one line per link slot. */
 	n += sysfs_emit_at(buf, n,
 		"grouped %d\nlink_quarantines %llu\nlink_silences %llu\nlink_tx_stalls %llu\n"
-		"link_faults %llu\nattempts_superseded %llu\nlink_attaches %llu\nlink_detaches %llu\n",
+		"link_faults %llu\nattempts_superseded %llu\nattempts_restarted %llu\n"
+		"link_attaches %llu\nlink_detaches %llu\n",
 		d->grouped, d->link_quarantines, d->link_silences, d->link_tx_stalls,
-		d->link_faults, d->attempts_superseded, d->link_attaches, d->link_detaches);
+		d->link_faults, d->attempts_superseded, d->attempts_restarted,
+		d->link_attaches, d->link_detaches);
 	for (i = 0; i < SN_MAX_LINKS; i++) {
 		struct sn_link *x = d->links[i];
 
