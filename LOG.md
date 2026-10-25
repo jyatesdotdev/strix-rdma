@@ -1,6 +1,26 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-10-25 — wire v4, link engine and failover code on hardware
+- After the AC power reset both cables linked at boot. `f26f6db` (wire v4
+  attempts, link-aware engine, LINK_HELLO association, whole-attempt
+  failover; one link per device in the kernel) was validated as the first
+  load of that boot, no reboot: every gate on both cables, GPU paths, all six
+  perftest tools, forced READ fallback / lost-late READY / lost ACK. SEND ×5
+  1,922–1,939 and WRITE ×5 1,904–1,907 MiB/s per direction; ping 256 B p50
+  13.7 µs, 10 KiB exchange p50 21.0 µs (200 µs gaps), within earlier boots'
+  range; 5/20 MiB exchanges max 2.4/12.2 ms; no burst stalls; no kernel
+  messages. Both gufo servers restored.
+- **A gate bug, found and fixed:** the recovery gate's counter check was a
+  bare `[[ ... ]]` under `set -e`, which macOS bash 3.2 never fails on, so a
+  counter that did not rise would still have passed. One did:
+  `zc_read_fallback` rose on only one host in runs C and F (it depends on
+  timing: a forced READ timeout falls back only if the reply has not landed
+  first). The gate now fails explicitly, requires every injection and drop
+  counter to rise on each host and fallbacks across the pair; runs B, C and F
+  all meet that. Every Mac-side check of the same form was made explicit too;
+  none of the values they guarded in reported results would have failed.
+
 ## 2026-10-25 — stage 3a reboot: max2 hung in shutdown; 3b step 1 offline
 - **max2 did not come back** from the reboot that installed the wire-v4
   attempts build (`2825c3e`): it answered ping, refused SSH and port 8080
@@ -10,6 +30,15 @@ Running log of noteworthy work; newest first.
   Earlier reboots today with the same pair (A, B, A2, B2, C) all came back.
   No shutdown capture was armed, so the cause is unknown. **Stopped; needs a
   physical power cycle.** max rebooted onto the v4 build and serves gufo.
+- **Recovering max2:** max was powered off to identify it, max2 was power
+  cycled by hand. Its journal ends at `systemd-shutdown: Sending SIGTERM to
+  remaining processes`, so the hang was in late shutdown (device shutdown),
+  with the kernel alive enough to answer ping. **After the hard power-off
+  neither USB4 cable linked on either host** (`usb4_port*/link=none`, no
+  USB-C partner, no hotplug event even on re-plug) until both machines were
+  powered off and AC power was pulled. Then both links came up at boot.
+  Future reboots arm `tools/scripts/arm-shutdown-capture.sh` (netconsole and
+  `initcall_debug` to the Mac), so a repeat hang names its device.
 - Rail groups 3b step 1, offline: the engine is link-aware, with per-link
   control queues, routing (attempt link, reply on arrival link) and the
   SN_LINK_HELLO association with quarantine. Engine tests 53–56; six link
