@@ -166,17 +166,22 @@ name_by_cable() {
     local bound i j d svc dom n=0 rank
     local -a devs=() doms=() sorted=()
     command -v rdma >/dev/null || { log "note: no rdma tool; devices keep their probe-order names"; return 0; }
-    bound=$(ls -d /sys/bus/thunderbolt/drivers/strix_nhi/*-*.* 2>/dev/null | wc -l)
+    # Globs, not ls: under set -e a failed $(ls ...) assignment ends the script.
+    bound=0
+    for d in /sys/bus/thunderbolt/drivers/strix_nhi/*-*.*; do [ -e "$d" ] && bound=$((bound + 1)); done
     for i in $(seq 1 10); do
-        [ "$(ls -d /sys/class/infiniband/strix_nhi* 2>/dev/null | wc -l)" -ge "$bound" ] && break
+        n=0
+        for d in /sys/class/infiniband/strix_nhi*; do [ -e "$d" ] && n=$((n + 1)); done
+        [ "$n" -ge "$bound" ] && break
         sleep 1
     done
+    n=0
     for d in /sys/class/infiniband/strix_nhi*; do
         [ -e "$d" ] || return 0
         svc=$(basename "$(readlink -f "$d/device")")
         case "$svc" in [0-9]*-*.*) ;; *) return 0 ;; esac
         dom=${svc%%-*}
-        case " ${doms[*]} " in *" $dom "*) log "note: two cables on domain $dom; probe-order names kept"; return 0 ;; esac
+        case " ${doms[*]:-} " in *" $dom "*) log "note: two cables on domain $dom; probe-order names kept"; return 0 ;; esac
         devs+=("$(basename "$d")"); doms+=("$dom")
     done
     [ "${#devs[@]}" -ge 2 ] || return 0
@@ -230,9 +235,10 @@ reload_thunderbolt_core
 verify_core
 wait_xdomain
 load_verbs
-name_by_cable
 rc=0
 wait_active || rc=$?
+# Once a port is up, every bound service has registered its device.
+[ "$rc" -eq 0 ] && name_by_cable
 if [ "$rc" -eq 0 ]; then
     log "done: strix_nhi0 up"
 else
