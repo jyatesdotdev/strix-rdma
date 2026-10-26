@@ -1,6 +1,17 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-10-26 — gufo TP2 with 4 sessions
+- `--sessions 4` at the full 262,144 context (`GUFO_TP2_SESSIONS`, default now
+  4): 85.1 GiB GPU memory per rank (77.4 with 2), ~39 GiB still free per host,
+  in-memory snapshot cache 19.4 GiB. Sessions are preallocated at load.
+- Decode, 256 tokens, distinct prompts, two runs each: 1 request 36–42 tok/s;
+  2 concurrent 57–59 aggregate (31–33 each); 4 concurrent 79.7–79.9 aggregate
+  (22–23 each). All 14 requests status 200, no ERROR/WARN lines.
+- Each conversation's disk snapshot is ~61 MB per rank even when tiny (the
+  fixed recurrent state dominates), so the 128 GiB disk budget holds ~2,000
+  before LRU eviction.
+
 ## 2026-10-25 — gufo TP2 at the model's full 262,144-token context
 - **Why it is cheap:** Qwen3.8 Flash-Next is hybrid. Of 48 layers only 12 are
   full attention (`full_attention_interval` 4), with 2 KV heads of 256; the rest
