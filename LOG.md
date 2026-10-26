@@ -1,6 +1,21 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-10-25 — gufo TP2's disk continuation cache on
+- **What it holds:** continuation snapshots (KV and recurrent state plus the
+  n-gram hash window, `NgramHistory`, so a restored prefix hashes the next
+  tokens exactly). It does not cache the 54 GB n-gram embedding table, which
+  gufo reads with direct I/O through its own bounded row cache, out of the
+  page cache.
+- **Under TP2:** rank 0's store decides what is saved, restored and evicted
+  and writes its half; rank 1 keeps its half under rank 0's key, LRU-bounded.
+  Each host has `/var/lib/gufo-qwen-cache-tp2` (128 GiB + 4 GiB staging, the
+  single-host budgets); the Q4 cache is untouched. With it on, the in-memory
+  snapshot cache sizes itself to 26.6 GiB (was 32).
+- **Tested:** a fixed 26,480-token prompt, 17.17 s cold (1,559 tok/s), 0.11 s
+  from memory; each host wrote a 441 MB half. After restarting both ranks:
+  26,473 tokens restored from disk, 0.93 s, the same answer and output hash.
+
 ## 2026-10-25 — gufo TP2 Q8_0 is the persistent serving setup
 - **Units (`tools/systemd/strix-verbs-bringup.service`, `tools/gufo/`).** The
   bring-up runs once per boot (oneshot, manual starts refused, not ordered

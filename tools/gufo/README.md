@@ -19,6 +19,7 @@ over both hosts (TP2) on a `strix_nhi` verbs device. Measurements are in
 | model | Qwen3.8 Flash-Next **Q8_0** (unsloth, 188 GB) + the shared Q8_0 MTP head | same files |
 | GPU memory | about 72 GiB | about 72 GiB |
 | device | `strix_nhi0`, rail group over both cables (`rail_group=1`) | same |
+| disk cache | `/var/lib/gufo-qwen-cache-tp2`, 128 GiB + 4 GiB staging; decides what is saved and restored | its half of each snapshot, same budgets |
 
 Installed per host: the gufo binary as `/usr/local/bin/gufo-tp2`, the wrapper as
 `/usr/local/sbin/gufo-tp2-run`, the bring-up script as
@@ -46,8 +47,16 @@ sudo systemctl start gufo-tp2           # both hosts; either order
 journalctl -u gufo-tp2 -u strix-verbs-bringup -b
 ```
 
-Not enabled yet: gufo's disk continuation cache (`--cache-disk`), which the
-single-host service used; it has a TP-aware store but is untested here.
+The disk continuation cache keeps prompt prefixes across restarts and beyond
+the in-memory snapshot cache (26.6 GiB with it on). Each rank stores its half
+of every snapshot on its own host; rank 0 decides what is saved, restored and
+evicted, and a half missing on rank 1 only turns a restore into a miss. Tested:
+a 26,480-token prompt, 17.2 s cold, came back after a restart of both ranks
+with 26,473 tokens from disk in 0.93 s, the same answer. It stores
+continuation state (KV, recurrent state and the n-gram hash window); the
+54 GB n-gram embedding table has its own bounded row cache and is read with
+direct I/O. The single-host Q4 cache in `/var/lib/gufo-qwen-cache` is left
+untouched.
 
 Back to the single-host Q4 service on each host:
 

@@ -13,12 +13,25 @@
 #                       rank 1: --tp-rank 1 --tp-bootstrap-host <rank 0 IPv4>
 #   GUFO_TP2_MODEL      optional; default Qwen3.8 Flash-Next Q8_0
 #   GUFO_TP2_DEVICE     optional; default strix_nhi0
+#   GUFO_TP2_CACHE_DIR  optional; continuation disk cache, default
+#                       /var/lib/gufo-qwen-cache-tp2 (empty disables it). Each
+#                       rank keeps its half of every snapshot in its own host's
+#                       directory; rank 0 decides what is saved and restored.
+#   GUFO_TP2_CACHE_BYTES / GUFO_TP2_CACHE_STAGING_BYTES  optional; default
+#                       128 GiB and 4 GiB, the single-host service's budgets
 set -euo pipefail
 : "${GUFO_TP2_TOKEN:?GUFO_TP2_TOKEN must be set (/etc/gufo-tp2.env)}"
 : "${GUFO_TP2_RANK_ARGS:?GUFO_TP2_RANK_ARGS must be set (/etc/gufo-tp2.env)}"
 models=/home/jryates/models/qwen3.8-flash-next
 model=${GUFO_TP2_MODEL:-$models/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf}
 device=${GUFO_TP2_DEVICE:-strix_nhi0}
+cache_dir=${GUFO_TP2_CACHE_DIR-/var/lib/gufo-qwen-cache-tp2}
+cache_args=()
+if [ -n "$cache_dir" ]; then
+    cache_args=(--cache-disk "$cache_dir"
+                --cache-disk-bytes "${GUFO_TP2_CACHE_BYTES:-137438953472}"
+                --cache-disk-staging-bytes "${GUFO_TP2_CACHE_STAGING_BYTES:-4294967296}")
+fi
 
 waited=0
 until [ "$(cat "/sys/class/infiniband/$device/ports/1/state" 2>/dev/null)" = "4: ACTIVE" ]; do
@@ -40,4 +53,5 @@ exec /usr/local/bin/gufo-tp2 serve llm \
     --tp-world-size 2 --tp-bootstrap-port 19475 --tp-control-port 19476 \
     --tp-rdma-device "$device" --tp-gid-index 0 \
     --tp-control-token "$GUFO_TP2_TOKEN" \
+    "${cache_args[@]}" \
     $GUFO_TP2_RANK_ARGS

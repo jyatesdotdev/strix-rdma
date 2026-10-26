@@ -17,7 +17,7 @@ Description=Gufo Qwen3.8 Flash-Next Q8_0, tensor parallel over two hosts (strix_
 Wants=network-online.target strix-verbs-bringup.service
 After=network-online.target
 Conflicts=gufo.service
-RequiresMountsFor=/home/jryates/models/qwen3.8-flash-next
+RequiresMountsFor=/home/jryates/models/qwen3.8-flash-next /var/lib/gufo-qwen-cache-tp2
 # Keep retrying while the peer is down or restarting.
 StartLimitIntervalSec=0
 
