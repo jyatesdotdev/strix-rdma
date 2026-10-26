@@ -1,0 +1,34 @@
+# Bring the native verbs stack up once per boot: reload the patched thunderbolt
+# core from updates/, keep thunderbolt_net out, load strix_nhi
+# (tools/scripts/strix-verbs-bringup.sh, installed as
+# /usr/local/sbin/strix-verbs-bringup).
+#
+# It waits for the peer's XDomain without limit, so the two hosts can boot in
+# either order, and it is not ordered before multi-user.target, so a late peer
+# does not hold up boot. Manual starts are refused: re-probing a data plane
+# that has carried bursts can wedge the router until a power cycle, so the
+# stack is loaded exactly once per boot (see the script's header).
+#
+# Rail groups (one device per peer over both cables) are chosen by
+# /etc/modprobe.d/strix-rail-group.conf: "options strix_nhi rail_group=1".
+
+[Unit]
+Description=strix-rdma native verbs bring-up (once per boot)
+DefaultDependencies=no
+Requires=basic.target
+After=basic.target systemd-modules-load.service
+Before=shutdown.target
+Conflicts=shutdown.target
+RefuseManualStart=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=WAIT_XDOMAIN_SECONDS=0
+ExecStart=/usr/local/sbin/strix-verbs-bringup
+# 3: loaded, port not yet ACTIVE (the peer is still coming up; it converges).
+SuccessExitStatus=3
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

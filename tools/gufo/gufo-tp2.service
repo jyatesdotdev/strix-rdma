@@ -1,0 +1,42 @@
+# gufo Qwen3.8 Flash-Next Q8_0, tensor parallel over two hosts on strix_nhi:
+# rank 0 (max) serves HTTP on :8080, rank 1 (max2) serves nothing. The same
+# unit on both hosts; /etc/gufo-tp2.env holds the rank arguments and the shared
+# control token (tools/gufo/gufo-tp2.env.example). Replaces the single-host
+# gufo.service (Conflicts=), which stays installed but disabled.
+#
+# Install (each host): the gufo binary as /usr/local/bin/gufo-tp2,
+# tools/gufo/run-gufo-tp2.sh as /usr/local/sbin/gufo-tp2-run (both bin_t under
+# SELinux; /usr/local/libexec is usr_t and services cannot run from it), this unit and
+# tools/systemd/strix-verbs-bringup.service under /etc/systemd/system; then
+#   systemctl disable gufo; systemctl enable strix-verbs-bringup gufo-tp2
+#
+# Verbs test tools need the device: stop this unit on both hosts first.
+
+[Unit]
+Description=Gufo Qwen3.8 Flash-Next Q8_0, tensor parallel over two hosts (strix_nhi)
+Wants=network-online.target strix-verbs-bringup.service
+After=network-online.target
+Conflicts=gufo.service
+RequiresMountsFor=/home/jryates/models/qwen3.8-flash-next
+# Keep retrying while the peer is down or restarting.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=jryates
+Group=jryates
+Environment=HOME=/home/jryates
+EnvironmentFile=/etc/gufo-tp2.env
+ExecStart=/usr/local/sbin/gufo-tp2-run
+Restart=always
+RestartSec=15
+TimeoutStopSec=45
+KillSignal=SIGINT
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+LimitCORE=0
+MemoryMax=118G
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

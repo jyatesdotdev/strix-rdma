@@ -1,6 +1,29 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-10-25 — gufo TP2 Q8_0 is the persistent serving setup
+- **Units (`tools/systemd/strix-verbs-bringup.service`, `tools/gufo/`).** The
+  bring-up runs once per boot (oneshot, manual starts refused, not ordered
+  before multi-user.target) and now waits for the peer's XDomain without limit
+  (`WAIT_XDOMAIN_SECONDS=0`; the script's default stays 30 s). `gufo-tp2`
+  (rank 0 on max serving `0.0.0.0:8080` with the single-host service's sampling
+  defaults, rank 1 on max2) runs a wrapper that waits for `strix_nhi0` ACTIVE
+  and then execs a pinned copy of the fork `3eb33a5` binary; `Restart=always`,
+  no start limit. Rail groups on (`rail_group=1`). The single-host Q4
+  `gufo.service` is disabled, not removed. Binaries in `bin_t` paths: SELinux
+  is enforcing and `/usr/local/libexec` is `usr_t`.
+- **On hardware:** a plain reboot of both hosts brought everything up with no
+  manual step: max2 booted ~27 s first and its rank waited for the device;
+  both ranks loaded Q8_0 in ~15 s; `:8080` answered from the LAN. Restarting
+  either rank alone: the other logged `tp_pair_lost action=exit`, systemd
+  restarted it, the pair served again in 33–34 s. Decode 46.8–51.8 tok/s on
+  short replies.
+- **Lab scripts** now wait for the boot unit instead of running the bring-up
+  after a reboot (a second bring-up could re-probe a live stack while the
+  peer is still booting), and stop `gufo-tp2` before tests: it holds the
+  device. gufo's disk continuation cache is not enabled yet (TP-aware, untested
+  here).
+
 ## 2026-10-25 — gufo TP2 on rail groups; Qwen3.8 Flash-Next Q8_0 over two nodes
 - **Quant choice, from the GGUF headers alone** (range-fetched, unsloth repo
   the local Q4 came from): TP2 splits the routed experts across ranks and gufo

@@ -149,6 +149,12 @@ sudo tools/scripts/strix-verbs-bringup.sh   # once per boot; read its header fir
 make -C tools/verbs                         # smoke tool against installed libibverbs
 ```
 
+To bring it up at every boot instead, install
+`tools/systemd/strix-verbs-bringup.service` (it runs the script once per boot,
+waits for the peer however late it boots, and refuses manual starts) with the
+script as `/usr/local/sbin/strix-verbs-bringup`. A workload on top, such as
+gufo tensor parallel over both hosts, is in [tools/gufo/](../tools/gufo/README.md).
+
 Prerequisites, the bounded interface contract and the acceptance gates:
 [docs/NATIVE_VERBS.md](NATIVE_VERBS.md). The data plane, its measurements and
 the defects they exposed: [docs/ZEROCOPY_VERBS.md](ZEROCOPY_VERBS.md). Kernel

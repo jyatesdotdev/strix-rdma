@@ -1,0 +1,43 @@
+#!/bin/bash
+# gufo tensor parallel over two hosts on a strix_nhi device; the ExecStart of
+# tools/gufo/gufo-tp2.service, installed as /usr/local/sbin/gufo-tp2-run.
+#
+# Waits for the device's port to go ACTIVE (the bring-up has run and the peer
+# is up), then execs gufo with this host's rank arguments. Waiting here rather
+# than in ExecStartPre keeps a late peer from holding up boot; Restart= in the
+# unit covers gufo exiting (for example while its peer restarts).
+#
+# /etc/gufo-tp2.env (EnvironmentFile; see gufo-tp2.env.example):
+#   GUFO_TP2_TOKEN      shared TP control token, the same on both hosts
+#   GUFO_TP2_RANK_ARGS  rank 0: --tp-rank 0 --host 0.0.0.0 --port 8080
+#                       rank 1: --tp-rank 1 --tp-bootstrap-host <rank 0 IPv4>
+#   GUFO_TP2_MODEL      optional; default Qwen3.8 Flash-Next Q8_0
+#   GUFO_TP2_DEVICE     optional; default strix_nhi0
+set -euo pipefail
+: "${GUFO_TP2_TOKEN:?GUFO_TP2_TOKEN must be set (/etc/gufo-tp2.env)}"
+: "${GUFO_TP2_RANK_ARGS:?GUFO_TP2_RANK_ARGS must be set (/etc/gufo-tp2.env)}"
+models=/home/jryates/models/qwen3.8-flash-next
+model=${GUFO_TP2_MODEL:-$models/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf}
+device=${GUFO_TP2_DEVICE:-strix_nhi0}
+
+waited=0
+until [ "$(cat "/sys/class/infiniband/$device/ports/1/state" 2>/dev/null)" = "4: ACTIVE" ]; do
+    if [ $((waited % 60)) -eq 0 ]; then
+        echo "gufo-tp2: waiting for $device port 1 ACTIVE (${waited} s)"
+    fi
+    sleep 2
+    waited=$((waited + 2))
+done
+
+# The production sampling defaults of the single-host service (gufo.service).
+# shellcheck disable=SC2086  # GUFO_TP2_RANK_ARGS is a list of arguments
+exec /usr/local/bin/gufo-tp2 serve llm \
+    --served-model-name qwen3.8-flash-next \
+    --model "$model" \
+    --mtp-model "$models/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf" --speculative mtp \
+    --context 65536 --sessions 2 --max-tokens 16384 --reasoning-effort medium \
+    --temperature 1.0 --top-p 0.95 --top-k 20 \
+    --tp-world-size 2 --tp-bootstrap-port 19475 --tp-control-port 19476 \
+    --tp-rdma-device "$device" --tp-gid-index 0 \
+    --tp-control-token "$GUFO_TP2_TOKEN" \
+    $GUFO_TP2_RANK_ARGS

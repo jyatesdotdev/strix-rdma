@@ -15,6 +15,8 @@
 # it. See docs/ZEROCOPY_VERBS.md, "Operational notes".
 #
 # Usage: strix-verbs-bringup.sh [--skip-tbnet-blacklist]
+#   WAIT_XDOMAIN_SECONDS (default 30; 0 waits without limit) for the peer's XDomain
+#   WAIT_ACTIVE_SECONDS  (default 90) for port 1 to go ACTIVE (exit 3 if not)
 set -euo pipefail
 
 SKIP_BLACKLIST=0
@@ -85,16 +87,22 @@ reload_thunderbolt_core() {
     modprobe ucsi_acpi 2>/dev/null || true
 }
 
-# The XDomain must have enumerated before strix_nhi can bind to it.
+# The XDomain must have enumerated before strix_nhi can bind to it. The boot
+# unit (tools/systemd/strix-verbs-bringup.service) sets WAIT_XDOMAIN_SECONDS=0,
+# wait without limit, so the two hosts can boot in either order.
 wait_xdomain() {
-    local i
-    for i in $(seq 1 30); do
+    local limit=${WAIT_XDOMAIN_SECONDS:-30} waited=0
+    while :; do
         if [ -n "$(ls -d /sys/bus/thunderbolt/devices/*-*.* 2>/dev/null)" ]; then
             return 0
         fi
+        if [ "$limit" -gt 0 ] && [ "$waited" -ge "$limit" ]; then
+            break
+        fi
         sleep 1
+        waited=$((waited + 1))
     done
-    log "error: no Thunderbolt XDomain enumerated within 30 s" >&2
+    log "error: no Thunderbolt XDomain enumerated within ${limit} s" >&2
     log "       is the peer powered and the cable seated?" >&2
     exit 1
 }
