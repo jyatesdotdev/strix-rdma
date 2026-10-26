@@ -17,7 +17,8 @@ over both hosts (TP2) on a `strix_nhi` verbs device. Measurements are in
 |---|---|---|
 | serves | HTTP on `0.0.0.0:8080` | nothing |
 | model | Qwen3.8 Flash-Next **Q8_0** (unsloth, 188 GB) + the shared Q8_0 MTP head | same files |
-| GPU memory | about 72 GiB | about 72 GiB |
+| context | 262,144 tokens per session, 2 sessions (the model's maximum) | same |
+| GPU memory | about 77 GiB | about 77 GiB |
 | device | `strix_nhi0`, rail group over both cables (`rail_group=1`) | same |
 | disk cache | `/var/lib/gufo-qwen-cache-tp2`, 128 GiB + 4 GiB staging; decides what is saved and restored | its half of each snapshot, same budgets |
 

@@ -13,6 +13,8 @@
 #                       rank 1: --tp-rank 1 --tp-bootstrap-host <rank 0 IPv4>
 #   GUFO_TP2_MODEL      optional; default Qwen3.8 Flash-Next Q8_0
 #   GUFO_TP2_DEVICE     optional; default strix_nhi0
+#   GUFO_TP2_CONTEXT    optional; tokens per session, default 262144 (the model's
+#                       maximum and gufo's cap); the same on both ranks
 #   GUFO_TP2_CACHE_DIR  optional; continuation disk cache, default
 #                       /var/lib/gufo-qwen-cache-tp2 (empty disables it). Each
 #                       rank keeps its half of every snapshot in its own host's
@@ -25,6 +27,7 @@ set -euo pipefail
 models=/home/jryates/models/qwen3.8-flash-next
 model=${GUFO_TP2_MODEL:-$models/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf}
 device=${GUFO_TP2_DEVICE:-strix_nhi0}
+context=${GUFO_TP2_CONTEXT:-262144}
 cache_dir=${GUFO_TP2_CACHE_DIR-/var/lib/gufo-qwen-cache-tp2}
 cache_args=()
 if [ -n "$cache_dir" ]; then
@@ -48,7 +51,7 @@ exec /usr/local/bin/gufo-tp2 serve llm \
     --served-model-name qwen3.8-flash-next \
     --model "$model" \
     --mtp-model "$models/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf" --speculative mtp \
-    --context 65536 --sessions 2 --max-tokens 16384 --reasoning-effort medium \
+    --context "$context" --sessions 2 --max-tokens 16384 --reasoning-effort medium \
     --temperature 1.0 --top-p 0.95 --top-k 20 \
     --tp-world-size 2 --tp-bootstrap-port 19475 --tp-control-port 19476 \
     --tp-rdma-device "$device" --tp-gid-index 0 \

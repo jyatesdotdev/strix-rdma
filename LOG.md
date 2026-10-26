@@ -1,6 +1,22 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-10-25 — gufo TP2 at the model's full 262,144-token context
+- **Why it is cheap:** Qwen3.8 Flash-Next is hybrid. Of 48 layers only 12 are
+  full attention (`full_attention_interval` 4), with 2 KV heads of 256; the rest
+  carry a fixed-size recurrent state. KV is f16, ~24 KiB per token, plus a small
+  sparse-attention indexer (4 heads × 128, top-2048). gufo caps `--context` at
+  the model's `context_length`, 262,144.
+- **Measured** (the service, `--context 262144 --sessions 2`): GPU memory per
+  rank 77.4 GiB (71.9 at 65,536); in-memory snapshot cache 23.8 GiB; ~39 GiB
+  free per host after a full window. A 256,314-token prompt with a passphrase
+  near the start: prefill 1,509 tok/s (1,559 at 26k), 170.8 s cold, decode
+  57.4 tok/s, both the passphrase and the record count recalled correctly; no
+  kernel messages.
+- `run-gufo-tp2.sh` defaults to 262,144 (`GUFO_TP2_CONTEXT`); pi's
+  `strix-max` model now advertises it. pi's dead `strix-max2` provider (the
+  single-host max2 service) is removed; `strix-max` already pointed at rank 0.
+
 ## 2026-10-25 — gufo TP2's disk continuation cache on
 - **What it holds:** continuation snapshots (KV and recurrent state plus the
   n-gram hash window, `NgramHistory`, so a restored prefix hashes the next
