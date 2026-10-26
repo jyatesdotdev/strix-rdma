@@ -23,7 +23,8 @@ fi
 cd "$SRC"
 for ko in drivers/thunderbolt/thunderbolt.ko \
           drivers/thunderbolt/thunderbolt_stream.ko \
-          drivers/net/thunderbolt/thunderbolt_net.ko; do
+          drivers/net/thunderbolt/thunderbolt_net.ko \
+          drivers/infiniband/hw/strix_nhi/strix_nhi.ko; do
     ./scripts/sign-file sha256 "$MOKDIR/mok.key" "$MOKDIR/mok.crt" "$ko"
     echo "signed: $ko"
 done

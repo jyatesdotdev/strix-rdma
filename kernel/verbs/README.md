@@ -29,9 +29,10 @@ make -C kernel/tests check-native-verbs CC=clang CFLAGS='-fsanitize=address,unde
 ```
 
 Target: Linux stable **v7.2.8** (the v7.2 API: `tb_nhi->dev`,
-`ib_umem_get_va`), with the twenty `kernel/zerocopy` patches rebased onto it
-(the v7.1 backport series is upstream in v7.2 and no longer applied), then both
-patches in this directory in order.
+`ib_umem_get_va`) with the three `kernel/core` patches (MSI-X flush, ring
+statistics, batched doorbells), then both patches in this directory in order.
+Since 2026-10-25 the retired zero-copy series is not applied (and the v7.1
+backport is upstream in v7.2); see `kernel/README.md`.
 Patch1 adds the separately approved, opt-in native path-lifetime core API;
 patch2 adds the native driver and RDMA Kconfig/Makefile entries. Existing path
 API signatures/behavior, USB4STREAM, thunderbolt-net, existing patches, lifecycle
@@ -57,14 +58,15 @@ round seventeen).
 ## Reproduce on the lab nodes (max / max2)
 
 End-to-end bring-up, assuming the nodes run Fedora 43 / 7.2.8 with
-the rebased zero-copy series and patch1 (`0001-thunderbolt-native-path-lifetime`)
-already installed (they are; see `kernel/README.md` for the kernel-side recipe).
+the patched core (`kernel/core` plus patch1, `0001-thunderbolt-native-path-lifetime`)
+already installed (they are; `kernel/scripts/host-build.sh` and `host-install.sh`
+build and install the whole set, `strix_nhi` included; see `kernel/README.md`).
 Both run Framework BIOS 3.06 / EC 3.0.6 since 2026-10-15. After any EC update,
 power both hosts off and unplug AC for 30 s: until then the USB-C controllers
 may not detect the cable at all (docs/ZEROCOPY_VERBS.md, round eighteen).
 
 ```sh
-# On each node, in the prepared tree ~/src/linux-stable (7.2.8 + zc01..20 + 0001):
+# On each node, in the prepared tree ~/src/linux-stable (7.2.8 + core/0001-0003 + 0001):
 git am ~/strix-rdma/kernel/verbs/0002-RDMA-add-opt-in-native-NHI-software-verbs.patch
 KREL=$(uname -r); LOCALVER=-${KREL#*-}
 make -j"$(nproc)" M=drivers/infiniband/hw/strix_nhi modules \

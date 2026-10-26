@@ -1,26 +1,61 @@
 # Kernel work
 
-## Separate experimental native verbs (default off)
+## What the hosts run (Linux 7.2.8, since 2026-10-25)
 
-[`verbs/`](verbs/README.md) adds a real native NHI RDMA/uverbs service plus an
-opt-in core lifetime extension **after** the existing eight backport and twenty
-zero-copy patches. It does not replace or change USB4STREAM behavior. Its normal
-rdma-core provider is in `../providers/strix_nhi/`; limits, CPU-copy semantics,
-Linux build evidence and unrun device/workload/hardware gates are documented in
-[`docs/NATIVE_VERBS.md`](../docs/NATIVE_VERBS.md). Existing install
-scripts do not activate it. Enabling its conditional core extension requires
-rebuilding the whole Thunderbolt module set together; the USB4STREAM-only
-module procedure below is not a native-verbs deployment procedure.
+Fedora's stock 7.2.8 kernel ships USB4STREAM, so the v7.1 backport is no longer
+applied. The native verbs driver, [`strix_nhi`](verbs/README.md), still needs a
+patched `thunderbolt.ko`: it imports seven symbols stock 7.2.8 does not export.
+That core is stock `v7.2.8` plus four patches, in this order:
 
-Two ways to get USB4STREAM onto the 7.1.5 Strix Halo hosts. Pick one:
+1. `core/0001` flushes posted MSI-X interrupt clears (a fix; formerly
+   zero-copy patch 11).
+2. `core/0002` adds ring progress statistics, `tb_ring_get_stats()` (the core
+   part of zero-copy patch 10).
+3. `core/0003` batches doorbell writes, `__tb_ring_batch_*()` (the core part of
+   zero-copy patch 16).
+4. `verbs/0001-thunderbolt-native-path-lifetime.patch` adds nonblocking native
+   path ownership, `tb_xdomain_try_{enable,disable}_native_paths()` and
+   `tb_service_try_native_properties_changed()`.
 
-## Option A — boot Linux 7.2
+`verbs/0002` then adds `strix_nhi` itself (default off, `enable=1`; provider in
+`../providers/strix_nhi/`, design and limits in
+[`docs/NATIVE_VERBS.md`](../docs/NATIVE_VERBS.md)). The core exports stock's
+symbols plus exactly those seven. Its `include/linux/thunderbolt.h` changes
+alter symbol versions, so the stock-source `thunderbolt_net` and
+`thunderbolt_stream` are rebuilt against it and installed with it.
+`CONFIG_INFINIBAND_STRIX_NHI` must be set when the core is built: the native
+path code is compiled only then.
+
+```sh
+kernel/scripts/host-build.sh    # running kernel's stable tag + the series; builds all four modules
+kernel/scripts/host-sign.sh     # Secure Boot hosts only (max2)
+kernel/scripts/host-install.sh  # into /lib/modules/$(uname -r)/updates/, depmod
+sudo tools/scripts/strix-verbs-bringup.sh
+```
+
+The initramfs still loads the stock core at boot. The bring-up reloads
+`thunderbolt` from `updates/`, keeps `thunderbolt_net` out (zero-copy mode needs
+it absent) and loads `strix_nhi`; see `verbs/README.md`.
+
+## Retired: the USB4STREAM zero-copy series and the v7.1 backport
+
+`zerocopy/` (twenty patches) and `backport/v7.1/` are no longer deployed
+(2026-10-25): nothing on the hosts uses `/dev/tbstream` zero-copy, and v7.2
+ships USB4STREAM. They stay for reference and `make check-kernel`. Their fixes
+to upstream code are candidates for submission: zero-copy patch 8
+(thunderbolt-net receive HopID ownership) and 9, 12 and 15 (USB4STREAM HopID
+attach, RX priming, CLOSE ordering); patch 11 lives on as `core/0001`. The rest
+of this file documents them as they were built and measured.
+
+### History: getting USB4STREAM onto the 7.1.5 hosts
+
+#### Option A — boot Linux 7.2 (taken)
 
 If a 7.2(-rc) kernel boots cleanly on the hosts, nothing here is needed for
 step 2 of the plan: enable `CONFIG_USB4_STREAM=m` (needs `CONFIGFS_FS` /
 `USB4_CONFIGFS`) and go straight to benchmarking.
 
-## Option B — backport to 7.1.5 (module-only, no kernel rebuild)
+#### Option B — backport to 7.1.5 (module-only, no kernel rebuild)
 
 `backport/v7.1/` holds the 8-patch USB4STREAM series, conflict-resolved so it
 applies cleanly on v7.1 (verified with `git am` on the v7.1 tag):
@@ -49,7 +84,7 @@ Resolution notes (deviations from mainline, all deliberate):
   assigned without `get_device()`, and the unused `__unregister_service()`
   helper is dropped.
 
-### Build on a host
+#### Build on a 7.1.5 host (retired)
 
 The patches change `struct tb_service`/`struct tb_ring` layout and
 `include/linux/thunderbolt.h`, so `thunderbolt.ko` and `thunderbolt_net.ko`
@@ -123,6 +158,8 @@ On the current `max`/`max2` pair this policy is installed, so the stream
 endpoints are `0660 root:tbstream`.
 
 ## Zero-copy UAPI (step 3 of the plan)
+
+*(Retired from deployment 2026-10-25; see above.)*
 
 `zerocopy/` contains the twenty-patch follow-on series to apply after the
 v7.1 backport. Patches 1–12 are the mapped-pool production module set.

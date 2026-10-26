@@ -1,0 +1,193 @@
+From 95e08ac290633e1e9d916b8229fff66e7b070dc6 Mon Sep 17 00:00:00 2001
+From: strix-rdma contributors <devnull@localhost>
+Date: Sun, 25 Oct 2026 17:39:17 -0700
+Subject: [PATCH 3/3] thunderbolt: Batch ring enqueue doorbell writes
+
+ring_write_descriptors() wrote the producer/consumer index MMIO register
+once per frame, so a 64-frame message paid 64 spinlock rounds and 64
+doorbell writes. The hardware only consumes the final index value and the
+MMIO write cannot bypass the coherent descriptor stores that precede it,
+so a single trailing write per batch is equivalent.
+
+Add __tb_ring_batch_begin/add/commit (with tb_ring_tx/rx batch wrappers)
+that hold ring->lock across a whole message and defer the doorbell to
+commit. The batched enqueue is atomic with respect to ring shutdown
+(ring->lock serializes ring->running).
+
+Core part of zero-copy series patch 16; its USB4STREAM conversion is
+dropped. strix_nhi uses the batch for its data ring.
+---
+ drivers/thunderbolt/nhi.c   | 56 ++++++++++++++++++++++++++++++++++--
+ include/linux/thunderbolt.h | 57 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 110 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/thunderbolt/nhi.c b/drivers/thunderbolt/nhi.c
+index 8a1f6af28..995008841 100644
+--- a/drivers/thunderbolt/nhi.c
++++ b/drivers/thunderbolt/nhi.c
+@@ -240,11 +240,20 @@ static u32 ring_list_count(struct list_head *head)
+  * ring_write_descriptors() - post frames from ring->queue to the controller
+  *
+  * ring->lock is held.
++ *
++ * The producer/consumer index is only written when @doorbell is true;
++ * batched enqueue paths defer it to __tb_ring_batch_commit() so a
++ * multi-frame message costs one MMIO write instead of one per frame.
++ * The hardware only consumes the final index value, and the doorbell
++ * MMIO write cannot bypass the coherent descriptor stores above it, so
++ * a single trailing write is equivalent to per-frame writes.
+  */
+-static void ring_write_descriptors(struct tb_ring *ring)
++static void ring_write_descriptors(struct tb_ring *ring, bool doorbell)
+ {
+ 	struct ring_frame *frame, *n;
+ 	struct ring_desc *descriptor;
++	bool posted = false;
++
+ 	list_for_each_entry_safe(frame, n, &ring->queue, list) {
+ 		if (ring_full(ring))
+ 			break;
+@@ -260,6 +269,9 @@ static void ring_write_descriptors(struct tb_ring *ring)
+ 		}
+ 		ring->descriptors_posted++;
+ 		ring->head = (ring->head + 1) % ring->size;
++		posted = true;
++	}
++	if (doorbell && posted) {
+ 		if (ring->is_tx)
+ 			ring_iowrite_prod(ring, ring->head);
+ 		else
+@@ -311,7 +323,7 @@ static void ring_work(struct work_struct *work)
+ 		ring->descriptors_completed++;
+ 		ring->tail = (ring->tail + 1) % ring->size;
+ 	}
+-	ring_write_descriptors(ring);
++	ring_write_descriptors(ring, true);
+ 
+ invoke_callback:
+ 	/* allow callbacks to schedule new work */
+@@ -338,7 +350,7 @@ int __tb_ring_enqueue(struct tb_ring *ring, struct ring_frame *frame)
+ 	spin_lock_irqsave(&ring->lock, flags);
+ 	if (ring->running) {
+ 		list_add_tail(&frame->list, &ring->queue);
+-		ring_write_descriptors(ring);
++		ring_write_descriptors(ring, true);
+ 	} else {
+ 		ret = -ESHUTDOWN;
+ 	}
+@@ -347,6 +359,44 @@ int __tb_ring_enqueue(struct tb_ring *ring, struct ring_frame *frame)
+ }
+ EXPORT_SYMBOL_GPL(__tb_ring_enqueue);
+ 
++/*
++ * Batched enqueue: __tb_ring_batch_begin() takes ring->lock once and
++ * verifies the ring is running, __tb_ring_batch_add() queues frames
++ * without ringing the doorbell, and __tb_ring_batch_commit() writes the
++ * producer/consumer index once for the whole batch and releases the
++ * lock.  Multi-frame messages (e.g. 64-frame zero-copy slots) otherwise
++ * pay one spinlock round and one MMIO write per frame.
++ */
++int __tb_ring_batch_begin(struct tb_ring *ring, unsigned long *flags)
++{
++	spin_lock_irqsave(&ring->lock, *flags);
++	if (!ring->running) {
++		spin_unlock_irqrestore(&ring->lock, *flags);
++		return -ESHUTDOWN;
++	}
++	return 0;
++}
++EXPORT_SYMBOL_GPL(__tb_ring_batch_begin);
++
++void __tb_ring_batch_add(struct tb_ring *ring, struct ring_frame *frame)
++{
++	list_add_tail(&frame->list, &ring->queue);
++	ring_write_descriptors(ring, false);
++}
++EXPORT_SYMBOL_GPL(__tb_ring_batch_add);
++
++void __tb_ring_batch_commit(struct tb_ring *ring, unsigned long flags)
++{
++	/* Writing an unchanged index is harmless (the hardware sees no new
++	 * descriptors), so no need to track whether anything was posted. */
++	if (ring->is_tx)
++		ring_iowrite_prod(ring, ring->head);
++	else
++		ring_iowrite_cons(ring, ring->head);
++	spin_unlock_irqrestore(&ring->lock, flags);
++}
++EXPORT_SYMBOL_GPL(__tb_ring_batch_commit);
++
+ /**
+  * tb_ring_poll() - Poll one completed frame from the ring
+  * @ring: Ring to poll
+diff --git a/include/linux/thunderbolt.h b/include/linux/thunderbolt.h
+index afa18f53c..b157e4f36 100644
+--- a/include/linux/thunderbolt.h
++++ b/include/linux/thunderbolt.h
+@@ -724,6 +724,63 @@ void tb_ring_stop(struct tb_ring *ring);
+ void tb_ring_free(struct tb_ring *ring);
+ 
+ int __tb_ring_enqueue(struct tb_ring *ring, struct ring_frame *frame);
++int __tb_ring_batch_begin(struct tb_ring *ring, unsigned long *flags);
++void __tb_ring_batch_add(struct tb_ring *ring, struct ring_frame *frame);
++void __tb_ring_batch_commit(struct tb_ring *ring, unsigned long flags);
++
++/**
++ * tb_ring_tx_batch_begin() - start a batched TX enqueue
++ * @ring: Ring to enqueue to
++ * @flags: IRQ flags storage for the held ring lock
++ *
++ * Takes ring->lock and verifies the ring is running.  On success the
++ * caller queues frames with tb_ring_tx_batch_add() and finishes with
++ * tb_ring_tx_batch_commit(), which writes the producer index once for
++ * the whole batch.
++ *
++ * Return: %-ESHUTDOWN if ring_stop() has been called, %0 otherwise.
++ */
++static inline int tb_ring_tx_batch_begin(struct tb_ring *ring,
++					 unsigned long *flags)
++{
++	WARN_ON(!ring->is_tx);
++	return __tb_ring_batch_begin(ring, flags);
++}
++
++static inline void tb_ring_tx_batch_add(struct tb_ring *ring,
++					struct ring_frame *frame)
++{
++	WARN_ON(!ring->is_tx);
++	__tb_ring_batch_add(ring, frame);
++}
++
++static inline void tb_ring_tx_batch_commit(struct tb_ring *ring,
++					   unsigned long flags)
++{
++	WARN_ON(!ring->is_tx);
++	__tb_ring_batch_commit(ring, flags);
++}
++
++static inline int tb_ring_rx_batch_begin(struct tb_ring *ring,
++					 unsigned long *flags)
++{
++	WARN_ON(ring->is_tx);
++	return __tb_ring_batch_begin(ring, flags);
++}
++
++static inline void tb_ring_rx_batch_add(struct tb_ring *ring,
++					struct ring_frame *frame)
++{
++	WARN_ON(ring->is_tx);
++	__tb_ring_batch_add(ring, frame);
++}
++
++static inline void tb_ring_rx_batch_commit(struct tb_ring *ring,
++					   unsigned long flags)
++{
++	WARN_ON(ring->is_tx);
++	__tb_ring_batch_commit(ring, flags);
++}
+ 
+ /**
+  * tb_ring_rx() - enqueue a frame on an RX ring
+-- 
+2.55.0
+

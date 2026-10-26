@@ -1,0 +1,264 @@
+From 72aa8cdedadd2a8f4fd9e8574afa5cbe4d3169a4 Mon Sep 17 00:00:00 2001
+From: strix-rdma contributors <devnull@localhost>
+Date: Sun, 25 Oct 2026 17:39:05 -0700
+Subject: [PATCH 2/3] thunderbolt: Add ring progress statistics
+
+Count posted and completed descriptors, interrupts and completion work runs
+per ring, and add tb_ring_get_stats() to snapshot them together with the
+software and hardware ring indices, the tail descriptor and the ring
+options, without touching the clear-on-read notification registers.
+
+Split from the USB4STREAM zero-copy diagnostics patch (zero-copy series
+patch 10), keeping only the core part strix_nhi reports through its
+native_stats; the diagnostic tb_ring_kick() is dropped, and the runtime PM
+calls use the 7.2 tb_nhi device.
+---
+ drivers/thunderbolt/nhi.c   | 94 +++++++++++++++++++++++++++++++++++++
+ include/linux/thunderbolt.h | 63 +++++++++++++++++++++++++
+ 2 files changed, 157 insertions(+)
+
+diff --git a/drivers/thunderbolt/nhi.c b/drivers/thunderbolt/nhi.c
+index d5e3ceef0..8a1f6af28 100644
+--- a/drivers/thunderbolt/nhi.c
++++ b/drivers/thunderbolt/nhi.c
+@@ -226,6 +226,16 @@ static bool ring_empty(struct tb_ring *ring)
+ 	return ring->head == ring->tail;
+ }
+ 
++static u32 ring_list_count(struct list_head *head)
++{
++	struct list_head *pos;
++	u32 count = 0;
++
++	list_for_each(pos, head)
++		count++;
++	return count;
++}
++
+ /*
+  * ring_write_descriptors() - post frames from ring->queue to the controller
+  *
+@@ -248,6 +258,7 @@ static void ring_write_descriptors(struct tb_ring *ring)
+ 			descriptor->eof = frame->eof;
+ 			descriptor->sof = frame->sof;
+ 		}
++		ring->descriptors_posted++;
+ 		ring->head = (ring->head + 1) % ring->size;
+ 		if (ring->is_tx)
+ 			ring_iowrite_prod(ring, ring->head);
+@@ -274,6 +285,7 @@ static void ring_work(struct work_struct *work)
+ 	LIST_HEAD(done);
+ 
+ 	spin_lock_irqsave(&ring->lock, flags);
++	ring->work_runs++;
+ 
+ 	if (!ring->running) {
+ 		/*  Move all frames to done and mark them as canceled. */
+@@ -296,6 +308,7 @@ static void ring_work(struct work_struct *work)
+ 			frame->sof = ring->descriptors[ring->tail].sof;
+ 			frame->flags = ring->descriptors[ring->tail].flags;
+ 		}
++		ring->descriptors_completed++;
+ 		ring->tail = (ring->tail + 1) % ring->size;
+ 	}
+ 	ring_write_descriptors(ring);
+@@ -457,6 +470,7 @@ irqreturn_t ring_msix(int irq, void *data)
+ 	spin_lock(&ring->nhi->lock);
+ 	ring_clear_msix(ring);
+ 	spin_lock(&ring->lock);
++	ring->interrupts++;
+ 	__ring_interrupt(ring);
+ 	spin_unlock(&ring->lock);
+ 	spin_unlock(&ring->nhi->lock);
+@@ -866,6 +880,85 @@ int tb_ring_throttling(struct tb_ring *ring, unsigned int interval_nsec)
+ }
+ EXPORT_SYMBOL_GPL(tb_ring_throttling);
+ 
++/**
++ * tb_ring_get_stats() - Snapshot diagnostic ring progress
++ * @ring: Ring to snapshot
++ * @stats: Destination for the snapshot
++ *
++ * The snapshot holds the NHI lock followed by the ring lock, matching the
++ * interrupt path. It deliberately avoids the clear-on-read notification
++ * registers.
++ *
++ * Return: %0 on success, %-EINVAL for an invalid destination.
++ */
++int tb_ring_get_stats(struct tb_ring *ring, struct tb_ring_stats *stats)
++{
++	struct ring_desc *descriptor;
++	unsigned long flags;
++	u32 index, indices;
++	int interrupt;
++	int pm_ret;
++
++	if (!stats)
++		return -EINVAL;
++
++	memset(stats, 0, sizeof(*stats));
++	pm_ret = pm_runtime_get_if_active(ring->nhi->dev);
++	spin_lock_irqsave(&ring->nhi->lock, flags);
++	spin_lock(&ring->lock);
++
++	stats->descriptors_posted = ring->descriptors_posted;
++	stats->descriptors_completed = ring->descriptors_completed;
++	stats->interrupts = ring->interrupts;
++	stats->work_runs = ring->work_runs;
++	stats->size = ring->size;
++	stats->hop = ring->hop;
++	stats->head = ring->head;
++	stats->tail = ring->tail;
++	stats->queued = ring_list_count(&ring->queue);
++	stats->in_flight = ring_list_count(&ring->in_flight);
++	stats->interval_nsec = ring->interval_nsec;
++	stats->irq = ring->irq;
++	stats->vector = ring->vector;
++	stats->is_tx = ring->is_tx;
++	stats->running = ring->running;
++
++	if (!ring_empty(ring)) {
++		descriptor = &ring->descriptors[ring->tail];
++		stats->tail_flags = descriptor->flags;
++		if (stats->tail_flags & RING_DESC_COMPLETED)
++			dma_rmb();
++		stats->tail_length = descriptor->length;
++		stats->tail_eof = descriptor->eof;
++		stats->tail_sof = descriptor->sof;
++	}
++
++	if (pm_ret > 0 && ring->running && !ring->nhi->going_away) {
++		indices = ioread32(ring_desc_base(ring) + 8);
++		if (ring->is_tx) {
++			stats->hw_posted = indices >> 16;
++			stats->hw_completed = indices & GENMASK(15, 0);
++		} else {
++			stats->hw_posted = indices & GENMASK(15, 0);
++			stats->hw_completed = indices >> 16;
++		}
++		stats->options = ioread32(ring_options_base(ring));
++
++		interrupt = ring_interrupt_index(ring);
++		index = REG_RING_INTERRUPT_BASE + interrupt / 32 * 4;
++		stats->interrupt_enabled =
++			ioread32(ring->nhi->iobase + index) & BIT(interrupt % 32);
++		stats->hw_valid = true;
++	}
++
++	spin_unlock(&ring->lock);
++	spin_unlock_irqrestore(&ring->nhi->lock, flags);
++	if (pm_ret > 0)
++		pm_runtime_put_noidle(ring->nhi->dev);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(tb_ring_get_stats);
++
+ /**
+  * nhi_mailbox_cmd() - Send a command through NHI mailbox
+  * @nhi: Pointer to the NHI structure
+@@ -968,6 +1061,7 @@ void nhi_interrupt_work(struct work_struct *work)
+ 		}
+ 
+ 		spin_lock(&ring->lock);
++		ring->interrupts++;
+ 		__ring_interrupt(ring);
+ 		spin_unlock(&ring->lock);
+ 	}
+diff --git a/include/linux/thunderbolt.h b/include/linux/thunderbolt.h
+index 557288c02..afa18f53c 100644
+--- a/include/linux/thunderbolt.h
++++ b/include/linux/thunderbolt.h
+@@ -544,6 +544,10 @@ struct tb_nhi {
+  * @queue: Queue holding frames to be transferred over this ring
+  * @in_flight: Queue holding frames that are currently in flight
+  * @work: Interrupt work structure
++ * @descriptors_posted: Number of descriptors posted to the NHI
++ * @descriptors_completed: Number of completed descriptors harvested
++ * @interrupts: Number of interrupts observed for this ring
++ * @work_runs: Number of ring work executions
+  * @is_tx: Is the ring Tx or Rx
+  * @running: Is the ring running
+  * @irq: MSI-X irq number if the ring uses MSI-X. %0 otherwise.
+@@ -572,6 +576,10 @@ struct tb_ring {
+ 	struct list_head queue;
+ 	struct list_head in_flight;
+ 	struct work_struct work;
++	u64 descriptors_posted;
++	u64 descriptors_completed;
++	u64 interrupts;
++	u64 work_runs;
+ 	bool is_tx:1;
+ 	bool running:1;
+ 	int irq;
+@@ -586,6 +594,60 @@ struct tb_ring {
+ 	wait_queue_head_t wait;
+ };
+ 
++/**
++ * struct tb_ring_stats - Diagnostic snapshot of one NHI ring
++ * @descriptors_posted: Descriptors posted since allocation
++ * @descriptors_completed: Completed descriptors harvested by ring work
++ * @interrupts: Interrupts observed for this ring
++ * @work_runs: Ring work executions
++ * @size: Descriptor count
++ * @hop: Local NHI ring HopID
++ * @head: Software producer/head index
++ * @tail: Software consumer/tail index
++ * @hw_posted: NHI-visible posted-descriptor index
++ * @hw_completed: NHI-visible completed-descriptor index
++ * @queued: Frames waiting for descriptor space
++ * @in_flight: Frames owned by the NHI
++ * @tail_flags: Current software-tail descriptor flags
++ * @tail_length: Current software-tail descriptor length
++ * @tail_eof: Current software-tail descriptor EOF/PDF value
++ * @tail_sof: Current software-tail descriptor SOF/PDF value
++ * @options: Raw NHI ring options register
++ * @interval_nsec: Configured interrupt-throttling interval
++ * @irq: Linux MSI-X IRQ, or 0 for shared MSI
++ * @vector: MSI-X vector index
++ * @is_tx: Whether this is a transmit ring
++ * @running: Whether the ring is enabled
++ * @interrupt_enabled: Whether the ring interrupt mask bit is enabled
++ * @hw_valid: Whether the hardware register fields are valid
++ */
++struct tb_ring_stats {
++	u64 descriptors_posted;
++	u64 descriptors_completed;
++	u64 interrupts;
++	u64 work_runs;
++	u32 size;
++	s32 hop;
++	u32 head;
++	u32 tail;
++	u32 hw_posted;
++	u32 hw_completed;
++	u32 queued;
++	u32 in_flight;
++	u32 tail_flags;
++	u32 tail_length;
++	u32 tail_eof;
++	u32 tail_sof;
++	u32 options;
++	u32 interval_nsec;
++	s32 irq;
++	u32 vector;
++	bool is_tx;
++	bool running;
++	bool interrupt_enabled;
++	bool hw_valid;
++};
++
+ /* Leave ring interrupt enabled on suspend */
+ #define RING_FLAG_NO_SUSPEND	BIT(0)
+ /* Configure the ring to be in frame mode */
+@@ -711,6 +773,7 @@ struct ring_frame *tb_ring_poll(struct tb_ring *ring);
+ void tb_ring_poll_complete(struct tb_ring *ring);
+ 
+ int tb_ring_throttling(struct tb_ring *ring, unsigned int interval_nsec);
++int tb_ring_get_stats(struct tb_ring *ring, struct tb_ring_stats *stats);
+ 
+ /**
+  * tb_ring_dma_device() - Return device used for DMA mapping
+-- 
+2.55.0
+

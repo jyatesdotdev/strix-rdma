@@ -1,6 +1,59 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-10-25 — slim core: the patched thunderbolt.ko is stock 7.2.8 plus four patches
+- **What changed.** The deployed core was v7.2.8 plus 22 patches (the twenty
+  zero-copy patches, a 7.2 adaptation, native paths). It is now v7.2.8 plus
+  four: `kernel/core/0001` MSI-X interrupt-clear flush (zero-copy patch 11),
+  `0002` ring progress statistics (the core part of patch 10;
+  `tb_ring_kick()` dropped), `0003` batched doorbells (the core part of patch
+  16), and `kernel/verbs/0001` native path ownership, unchanged. It exports
+  stock's 45 symbols plus exactly the seven `strix_nhi` imports; against the
+  full core only `tb_ring_kick` is gone. `thunderbolt_net` and
+  `thunderbolt_stream` are stock sources rebuilt against it. The zero-copy
+  series is retired (no `/dev/tbstream` user on either host); it stays in
+  `kernel/zerocopy/` for reference and its upstream-worthy fixes.
+- **Build.** `kernel/scripts/host-build.sh` is rewritten for 7.2.x (core +
+  verbs series, `CONFIG_INFINIBAND_STRIX_NHI=m`, all four modules); run in a
+  fresh v7.2.8 clone on max2 it reproduced the deployed modules (identical
+  `.text` and symbol CRCs; `.rodata` differs only in embedded build paths).
+  `host-install.sh` installs `strix_nhi` and no longer loads thunderbolt-net
+  (the bring-up loads the stack); `host-sign.sh` signs `strix_nhi`. The
+  previous full set is kept in `rollback-full/` on each host.
+- **Default mode, full arm (`S-slim-arm`), strix_nhi0 on cable 0-2:** SEND 2000
+  ×5 1,921–1,941 MiB/s (mean 1,936), WRITE 2000 ×5 1,900–1,908 (mean 1,905),
+  against the full core's same-boot A/B on that cable (SEND ×3 1,935–1,939,
+  WRITE ×3 1,902–1,908). 256 B ping RTT p50/p99 13.54/15.06 µs (gap 0), 10 KB
+  TP exchange p50 20.0–20.8 µs, as on the full core (13.40/14.89, 20.2). GPU
+  paths and perftest pass; one burst stall per host (one 165 ms sample in the
+  5 MB TP run, p99 2.31 ms). strix_nhi1 (cable 1-2): smoke, `write 200`, `read
+  200` byte-exact. No kernel warnings.
+- **Grouped mode:** one device per host, both links up, smoke/write/read
+  byte-exact, no kernel warnings. Full arm (`S-slim-grouped-arm`, started
+  about a minute after boot): SEND ×5 1,856–1,876, WRITE ×5 1,806–1,852 MiB/s,
+  6 burst stalls on max; a bulk-only rerun 13 minutes after boot: SEND ×5
+  1,874–1,904, WRITE ×5 1,826–1,878, 7 more stalls on max. That is about 3%
+  under the full core's best grouped arm (`K-arm`, 1,940–1,944 / 1,907–1,915,
+  no stalls) and well above its dip arms (`J-arm` 1,502–1,592, `G-stage3c1`
+  1,773–1,835, 19 and 31 stalls). Latency was better: 256 B p50/p99
+  12.21/13.93 µs, 10 KB exchange p50 19.63 µs. For `strix_nhi`'s rings the slim
+  core is behaviour-identical to the full core: of the dropped patches only
+  zero-copy patch 1 (per-frame interrupt suppression, inert unless a frame
+  sets `RING_FRAME_NO_INTERRUPT`, which `strix_nhi` never does) and
+  `tb_ring_kick()` (unused) touched the ring code, and default mode on cable
+  0-2 measured at baseline. The grouped shortfall carries the burst-stall
+  signature of the boot-to-boot variance (out of scope here); a cross-boot
+  A/B against `rollback-full/` would settle it.
+- **Incidents on the way.** A bisect arm (full core plus our thunderbolt_net,
+  no strix_nhi) hung max2 as its interfaces came up; hard reset, nothing
+  recorded (journald lost the last ~40 s). Disks checked after the resets on
+  both hosts: SMART clean, `xfs_scrub -n` on root, `xfs_repair -n` on /boot
+  and `fsck.vfat -n` on the ESP all clean. After the reset max2 showed new
+  virtual media (sda, sr0) and GRUB named its disk hd2, failing the deploy's
+  exact `/proc/cmdline` check; the check now ignores GRUB's disk index.
+- **Next:** the mid-transfer-pull wedge on the slim core. If it still wedges,
+  the eighteen dropped patches are cleared.
+
 ## 2026-10-25 — the mid-burst-pull wedge: router side localized; stock thunderbolt-net recovers
 - **Trial 1** (grouped, fresh HopIDs and ring rotation, `a98999d`): landed 70 s
   after `perftest` had ended, an idle pull; rejoined. The ring rotation was
