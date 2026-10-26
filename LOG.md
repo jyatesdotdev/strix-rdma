@@ -1,6 +1,42 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-10-25 — gufo TP2 on rail groups; Qwen3.8 Flash-Next Q8_0 over two nodes
+- **Quant choice, from the GGUF headers alone** (range-fetched, unsloth repo
+  the local Q4 came from): TP2 splits the routed experts across ranks and gufo
+  reads the 54 GB per-layer token-embedding table from disk on demand
+  (`ple_table`, "read from disk only"), so a rank needs about half the experts
+  plus ~5.5 GB of other tensors. Q8_0 (188 GB) is the largest that fits (~70
+  GB per rank; BF16 would need ~120) and adds no tensor type the Q4 does not
+  already run (the Q4 carries 4.5 GB of Q8_0 experts); UD-Q6_K_XL would be
+  gufo's first Q6_K experts. Downloaded on both hosts (max has no SSH key to
+  max2; a Mac relay ran at 8 MB/s), every shard checked against the published
+  SHA-256 on both. Loaded: 71.8 GiB GPU memory per rank (Q4: 48.0).
+- **TP2 runs unchanged on the grouped device** (`--tp-rdma-device
+  strix_nhi0`, RoCE v2 GID index 0; GIDs from the instance tokens).
+- **Measured on the slim core, gufo fork `3eb33a5`, MTP on,** `gufo-bench`
+  ×2 and `gufo-long` (tok/s; decode 256 tokens n=6, two concurrent decodes n=4,
+  prefill 15.4k n=6 and 26.5k n=3):
+
+  | | decode | 2 concurrent | prefill 15.4k | prefill 26.5k |
+  |---|---|---|---|---|
+  | Q4 default (one cable) | 54.6–54.9 | 70.8–75.7 | 1,656–1,677 | 1,688–1,710 |
+  | Q4 grouped | 54.2–54.9 | 70.3–74.7 | 1,662–1,699 | 1,730–1,732 |
+  | Q8 default (warm) | 45.4–47.0 | 64.1–67.5 | 1,390–1,398 | 1,540–1,541 |
+  | Q8 grouped | 46.6–47.2 | 60.4–65.3 | 1,396–1,400 | 1,553–1,567 |
+
+  The first default-mode Q8 pass, minutes after a reboot with a cold page
+  cache, decoded 43.3–47.1; one burst stall per host on the single cable
+  during the runs fits the isolated short-reply outliers in default mode.
+- **Grouped against default:** decode the same, prefill 1–2% faster, Q8
+  decode slightly tighter. TP2 is not bandwidth-bound at gufo's message
+  sizes, so for gufo rail groups buy robustness (cable failover), not speed.
+- **Q8 against Q4:** decode −14%, prefill −16% at 15.4k and −10% at 26.5k,
+  two concurrent decodes −11%; Q8 TP2 decode (47) still beats single-host Q4
+  (44.0–44.1, 2026-10-19). Both answer the prefill count correctly (700, six
+  of six); greedy outputs are deterministic and differ slightly between the
+  quants.
+
 ## 2026-10-25 — slim core: the patched thunderbolt.ko is stock 7.2.8 plus four patches
 - **What changed.** The deployed core was v7.2.8 plus 22 patches (the twenty
   zero-copy patches, a 7.2 adaptation, native paths). It is now v7.2.8 plus
