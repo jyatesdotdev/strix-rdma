@@ -1,6 +1,25 @@
 # LOG
 Running log of noteworthy work; newest first.
 
+## 2026-12-08 — gufo TP2 redeployed on current fork code; the bulk port
+- **What:** Rebuilt the `tp2-rdma` configuration (`cmake --preset release`,
+  `GUFO_ENABLE_TP2_RDMA=ON`, `/opt/rocm-therock`) from fork `rdma` at
+  `4541e060` plus the GID patch, and rolled it out to both hosts
+  (`afaad92c…`). The pair aborted after loading weights with
+  `TP bulk accept timed out` on rank 0 and `TP bulk connect: No route to host`
+  on rank 1. Cause: fork builds since December open a **bulk channel on
+  `control_port + 1` = 19477**, which firewalld did not allow. Opening
+  19477/tcp on both hosts fixed it; the pair loaded (split 24/48) and served
+  (`finish=stop`, content `ready`).
+- **Why:** The service had been on an October build; the newer fork work (BF16
+  RDMA, split MTP attention, cooperative column splits) was undeployable until
+  the transport came up.
+- **Impact:** Ports 19475/19476/19477 must be open both ways — documented in
+  `tools/gufo/README.md` and the wrapper header. The GID patch is opened
+  upstream as [neuhaus/gufo#22](https://github.com/neuhaus/gufo/pull/22).
+  Building now needs XRT, a Rust 1.88 toolchain, `opus-devel`,
+  `libuuid-devel` and `ffmpeg-free-devel` on the build host.
+
 ## 2026-10-26 — gufo TP2 with 4 sessions
 - `--sessions 4` at the full 262,144 context (`GUFO_TP2_SESSIONS`, default now
   4): 85.1 GiB GPU memory per rank (77.4 with 2), ~39 GiB still free per host,

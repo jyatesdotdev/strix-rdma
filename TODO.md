@@ -54,17 +54,21 @@ continue. Evidence and background live in the linked docs.
     a 67 ms timeout and 7 retries until RTS sets its own
 
   Round twenty-one's comparison table.
-- [ ] **gufo's RoCE v2 GID check.** For an Ethernet link layer gufo requires a
-  RoCE v2 GID even when `--tp-gid-index` names one; ours is IB-typed, so it
-  ran with a 4-line patch to `SelectGid`
-  (`tools/gufo/0001-tp2-accept-an-explicit-non-RoCE-v2-GID.patch`). The
-  options:
-  - (a) Upstream that patch: an explicit index accepts any type but RoCE v1.
-  - (b) Report an InfiniBand link layer instead, which also changes gufo's
-    hop limit (1, which we would have to accept) and every consumer's view.
-  - (c) Claim RoCE v2, which would make the core resolve a MAC through a
-    netdev for every QP, as Donnerkeule does. A large change for a false
-    claim.
+- [x] **gufo's RoCE v2 GID check (2026-12-08).** For an Ethernet link layer
+  gufo required a RoCE v2 GID even when `--tp-gid-index` names one; ours is
+  IB-typed, so it ran with a 4-line patch to `SelectGid`
+  (`tools/gufo/0001-tp2-accept-an-explicit-non-RoCE-v2-GID.patch`), now opened
+  upstream as [neuhaus/gufo#22](https://github.com/neuhaus/gufo/pull/22): an
+  explicit index accepts any type but RoCE v1. Rejected alternatives:
+  - Report an InfiniBand link layer instead, which also changes gufo's hop
+    limit (1, which we would have to accept) and every consumer's view.
+  - Claim RoCE v2, which would make the core resolve a MAC through a netdev
+    for every QP, as Donnerkeule does. A large change for a false claim.
+- [x] **TP2 bulk port (2026-12-08).** Fork builds since December 2026 open a
+  bulk weight/checkpoint channel on `control_port + 1` (19477), which is not a
+  flag. Both hosts need it open in firewalld; without it the pair loads weights
+  and then aborts with `TP bulk accept timed out` / `TP bulk connect: No route
+  to host`. Documented in `tools/gufo/README.md` (Ports).
 - [x] **gufo TP2 prefill bandwidth (2026-10-19).** Striping across both ring
   pairs raised TP2 prefill from ~1,000 to 1,649–1,697 tok/s, within 1–4% of
   one host (1,718–1,722). Beating one host needs more than two rings: a second

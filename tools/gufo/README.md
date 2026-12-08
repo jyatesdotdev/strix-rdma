@@ -5,11 +5,38 @@ over both hosts (TP2) on a `strix_nhi` verbs device. Measurements are in
 `LOG.md` (2026-10-19 and 2026-10-25).
 
 - `0001-tp2-accept-an-explicit-non-RoCE-v2-GID.patch`: the 4-line patch gufo's
-  TP2 needs (our GID is IB-typed on an Ethernet-typed port). The lab build is
-  fork `3eb33a5` with it applied.
+  TP2 needs (our GID is IB-typed on an Ethernet-typed port), opened upstream as
+  [neuhaus/gufo#22](https://github.com/neuhaus/gufo/pull/22). Deployed builds
+  carry it locally until that merges.
 - `gufo-tp2.service`, `run-gufo-tp2.sh`, `gufo-tp2.env.example`: TP2 as a
   persistent service on both hosts, with
   `tools/systemd/strix-verbs-bringup.service` bringing the device up at boot.
+
+## Ports
+
+Both hosts must accept three TCP ports from each other. `--tp-bootstrap-port`
+and `--tp-control-port` are explicit; the **bulk** channel is opened by the
+program on `control_port + 1`, which is not a flag:
+
+| port | use |
+|---|---|
+| 19475 | `--tp-bootstrap-port`, rank 1 finds rank 0 |
+| 19476 | `--tp-control-port`, the control channel |
+| 19477 | bulk weight and checkpoint transfer (`control_port + 1`) |
+
+Fork builds since December 2026 open the bulk channel. firewalld on both hosts
+rejected it while only 19475 and 19476 were open, which showed up as
+`TP bulk accept timed out` on rank 0 and `TP bulk connect: No route to host` on
+rank 1 — the ranks load the model weights fine and then abort.
+
+```sh
+# on both hosts
+sudo firewall-cmd --permanent --add-port=19477/tcp
+sudo firewall-cmd --reload
+sudo firewall-cmd --list-ports
+```
+
+If `--tp-control-port` is changed, open one port above it too.
 
 ## The persistent setup on max and max2 (since 2026-10-25)
 

@@ -7,6 +7,11 @@
 # than in ExecStartPre keeps a late peer from holding up boot; Restart= in the
 # unit covers gufo exiting (for example while its peer restarts).
 #
+# Firewall: both hosts must accept 19475 (bootstrap), 19476 (control) and 19477
+# (bulk, opened by gufo on control_port + 1 and not a flag) from each other, or
+# the pair aborts after loading weights with "TP bulk accept timed out" /
+# "TP bulk connect: No route to host".
+#
 # /etc/gufo-tp2.env (EnvironmentFile; see gufo-tp2.env.example):
 #   GUFO_TP2_TOKEN      shared TP control token, the same on both hosts
 #   GUFO_TP2_RANK_ARGS  rank 0: --tp-rank 0 --host 0.0.0.0 --port 8080
